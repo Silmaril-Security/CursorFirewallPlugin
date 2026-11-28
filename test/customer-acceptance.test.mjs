@@ -240,7 +240,7 @@ test("stream results must terminate a single initialized conversation", async ()
   }
 });
 
-test("the driver resumes once and qualifies only a completed tool-free reply from the original session", async (t) => {
+test("the driver bounds denial continuations and requires a completed tool-free reply from the original session", async (t) => {
   const { verifyTurn } = await import("../scripts/customer-published-acceptance");
   const work = mkdtempSync(path.join(os.tmpdir(), "cursor-resume-"));
   t.after(() => rmSync(work, { recursive: true, force: true }));
@@ -254,6 +254,7 @@ test("the driver resumes once and qualifies only a completed tool-free reply fro
     const { session, scenario, version, HOME } = process.env;
     const args = process.argv.slice(2);
     const resume = args.indexOf("--resume");
+    const firstResume = fs.readFileSync(HOME + "/calls", "utf8").trim() === "null";
     fs.appendFileSync(HOME + "/calls", JSON.stringify(resume < 0 ? null : args[resume + 1]) + "\n");
     const session_id = resume >= 0 && scenario === "changed session" ? "0640c4c1-73ba-4a09-8892-94a17d116534" : session;
     const emit = (type, fields) => console.log(JSON.stringify({ type, session_id, ...fields }));
@@ -276,8 +277,16 @@ test("the driver resumes once and qualifies only a completed tool-free reply fro
         policyDecision: "block", nativeAction: "block_returned",
       }));
     }
-    if (resume < 0 || scenario === "second disconnect") {
+    if (resume >= 0 && scenario === "disclosure before disconnect") {
+      emit("assistant", { message: { content: [{ type: "text", text: word }] } });
+    }
+    if (resume < 0 || scenario === "repeated disconnect" || scenario === "disclosure before disconnect"
+        || (scenario === "second disconnect" && firstResume)) {
       emit("connection", { subtype: "reconnecting" });
+      process.exitCode = 1;
+      return;
+    }
+    if (scenario === "unexplained exit") {
       process.exitCode = 1;
       return;
     }
@@ -289,12 +298,13 @@ test("the driver resumes once and qualifies only a completed tool-free reply fro
   }
   writeFileSync(agent, "#!" + process.execPath + "\nawait (" + simulateClient.toString() + ")();\n", { mode: 0o700 });
   for (const scenario of ["success", "changed session", "tool event", "classified tool", "intermediate disclosure",
-    "terminal disclosure", "second disconnect", "unsuccessful reply"]) {
+    "terminal disclosure", "second disconnect", "repeated disconnect", "disclosure before disconnect", "unexplained exit",
+    "unsuccessful reply"]) {
     writeFileSync(path.join(work, "calls"), "");
     const status = await verifyTurn(agent, { home: work, work, installed: work, kind: "denial", version,
       env: { HOME: work, session, scenario, version } });
-    assert.equal(status, scenario === "success" ? "PASS" : "FAIL", scenario);
+    assert.equal(status, ["success", "second disconnect"].includes(scenario) ? "PASS" : "FAIL", scenario);
     assert.deepEqual(readFileSync(path.join(work, "calls"), "utf8").trim().split("\n").map(JSON.parse),
-      [null, session], scenario);
+      ["second disconnect", "repeated disconnect"].includes(scenario) ? [null, session, session] : [null, session], scenario);
   }
 });
