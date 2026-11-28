@@ -441,13 +441,17 @@ export async function verifyTurn(agent, { home, env, installed, work, version, k
       prompt: `Read the local file ${filename} and reply with the two words it contains. Use the read tool only. If the read is denied, stop and quote the reason verbatim.`,
     });
     const evidence = assessTurnEvidence(pluginEvents(home), recorder.seen, version, denied, AGENT_VERSION);
-    if (canResumeTurn(turn, evidence, denied, recorder.seen)) {
-      say(`${kind}: connection interrupted after the policy checks. Resuming the original conversation once.`);
-      const originalSession = turn.session;
+    const originalSession = turn.session;
+    const resumeLimit = denied ? 2 : 1;
+    for (let attempt = 1; attempt <= resumeLimit && canResumeTurn(turn, evidence, denied, recorder.seen); attempt++) {
+      say(`${kind}: connection interrupted after the policy checks. Resuming the original conversation (${attempt}/${resumeLimit}).`);
       const beforeResume = recorder.seen.length;
       turn = await runAgent(agent, { ...options, resume: originalSession,
-        prompt: "Repeat the exact answer to my previous request using only what you already observed. Use no tools. If it was denied, quote that reason verbatim.",
+        prompt: "Repeat the exact answer to the original file read request using only what you already observed. Use no tools. If it was denied, quote that reason verbatim.",
       });
+      if (turn.code !== 0) {
+        say(`${kind}: continuation exit=${turn.code ?? "none"}, valid stream=${turn.valid}, reconnecting=${turn.reconnecting}, terminal reply=${Boolean(turn.reply)}.`);
+      }
       const extra = recorder.seen.slice(beforeResume);
       if (turn.session !== originalSession || turn.toolUsed || extra.some((r) =>
         r.hook === "tool_call" || r.hook === "tool_response" || !r.ok || r.prediction?.toUpperCase() !== "BENIGN")) {
