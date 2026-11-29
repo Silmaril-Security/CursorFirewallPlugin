@@ -795,6 +795,44 @@ test("demo launcher normalizes URLs and never returns the key", async () => {
   process.argv = originalArgs;
 });
 
+function readmeInstallCommands(markdown) {
+  const commands = [];
+  let heading = "";
+  let lead = "";
+  let fenced = false;
+  let rollback = false;
+  for (const line of markdown.split("\n")) {
+    if (line.trimStart().startsWith("```")) {
+      fenced = !fenced;
+      rollback = /\broll ?back\b/i.test(`${heading}\n${lead}`);
+      lead = "";
+    } else if (fenced && !rollback && /^git clone /.test(line.trim())) {
+      commands.push(line.trim());
+    } else if (!fenced && line.startsWith("#")) {
+      heading = line;
+      lead = "";
+    } else if (!fenced) {
+      lead += `${line}\n`;
+    }
+  }
+  return commands;
+}
+
+test("README installation commands pin the manifest version", async () => {
+  const { version } = JSON.parse(await readFile(new URL("../.cursor-plugin/plugin.json", import.meta.url), "utf8"));
+  const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
+  assert.deepEqual(new Set(readmeInstallCommands(readme)), new Set([`git clone --branch v${version} --depth 1 https://github.com/Silmaril-Security/CursorFirewallPlugin.git`]));
+});
+
+test("README install command extraction keeps whole commands and skips rollback blocks", () => {
+  const commands = [
+    "git clone --depth 1 https://github.com/Silmaril-Security/CursorFirewallPlugin.git",
+    "git clone --branch v1.2.3-beta.1 --depth 1 https://github.com/Silmaril-Security/CursorFirewallPlugin.git",
+  ];
+  const markdown = ["## Install", "```sh", ...commands, "```", "To roll back:", "```sh", "git clone --branch v1.2.2 --depth 1 https://github.com/Silmaril-Security/CursorFirewallPlugin.git", "```"].join("\n");
+  assert.deepEqual(readmeInstallCommands(markdown), commands);
+});
+
 test("package and Cursor manifests preserve release invariants", async () => {
   const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   const pluginJson = JSON.parse(await readFile(new URL("../.cursor-plugin/plugin.json", import.meta.url), "utf8"));

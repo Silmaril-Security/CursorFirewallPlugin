@@ -6,16 +6,16 @@ The plugin classifies host-visible prompts, tool calls, tool results, file reads
 
 ## Install
 
-Release [v0.3.6](https://github.com/Silmaril-Security/CursorFirewallPlugin/releases/tag/v0.3.6)
-is available. Check out that release and install a lean copy into Cursor's
-local plugin directory for a reproducible installation. Node.js 22 or newer is
-required:
+Package version 0.3.6 installs from its immutable tag `v0.3.6`. Check the
+repository's [GitHub Releases page](https://github.com/Silmaril-Security/CursorFirewallPlugin/releases)
+for artifact availability. The tag contains the built `dist/cursor-hook.js`, so
+the installer writes a lean copy into Cursor's local plugin directory without
+installing dependencies or rebuilding. Node.js 22 or newer is required:
 
 ```sh
 git clone --branch v0.3.6 --depth 1 https://github.com/Silmaril-Security/CursorFirewallPlugin.git
 cd CursorFirewallPlugin
-npm ci
-npm run install:local
+node scripts/install-local.mjs
 ```
 
 Cursor rejects local-plugin symlinks whose targets are outside `~/.cursor/plugins/local`. The installer atomically writes only the packaged runtime, manifests, hooks, skill, and documentation; it excludes `node_modules`, source, and tests.
@@ -126,7 +126,7 @@ npm run pack:dry
 npm run install:local
 ```
 
-The committed `dist/cursor-hook.js` is rebuilt from TypeScript and bundles the pinned `@silmaril-security/sdk@0.11.0`, so explicit local modes, compatible legacy response modes, canonical governance resources, and governance decisions are preserved and users do not need to install dependencies after cloning a release.
+`npm run install:local` rebuilds `dist/cursor-hook.js` from TypeScript before installing. The committed bundle includes the pinned `@silmaril-security/sdk@0.11.0`, so explicit local modes, compatible legacy response modes, canonical governance resources, and governance decisions are preserved and a release installation runs `node scripts/install-local.mjs` without installing dependencies.
 
 ## Release acceptance
 
