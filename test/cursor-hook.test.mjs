@@ -795,6 +795,35 @@ test("demo launcher normalizes URLs and never returns the key", async () => {
   process.argv = originalArgs;
 });
 
+function readmeInstallPins(markdown) {
+  const pins = [];
+  let heading = "";
+  let lead = "";
+  let fenced = false;
+  let rollback = false;
+  for (const line of markdown.split("\n")) {
+    if (line.trimStart().startsWith("```")) {
+      fenced = !fenced;
+      rollback = /\broll ?back\b/i.test(`${heading}\n${lead}`);
+      lead = "";
+    } else if (fenced && !rollback) {
+      pins.push(...Array.from(line.matchAll(/git clone --branch v(\d+\.\d+\.\d+)/g), (match) => match[1]));
+    } else if (!fenced && line.startsWith("#")) {
+      heading = line;
+      lead = "";
+    } else if (!fenced) {
+      lead += `${line}\n`;
+    }
+  }
+  return pins;
+}
+
+test("README installation commands pin the manifest version", async () => {
+  const pluginJson = JSON.parse(await readFile(new URL("../.cursor-plugin/plugin.json", import.meta.url), "utf8"));
+  const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
+  assert.deepEqual([...new Set(readmeInstallPins(readme))], [pluginJson.version]);
+});
+
 test("package and Cursor manifests preserve release invariants", async () => {
   const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   const pluginJson = JSON.parse(await readFile(new URL("../.cursor-plugin/plugin.json", import.meta.url), "utf8"));
