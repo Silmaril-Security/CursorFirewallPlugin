@@ -10,7 +10,9 @@ Package version 0.3.6 installs from its immutable tag `v0.3.6`. Check the
 repository's [GitHub Releases page](https://github.com/Silmaril-Security/CursorFirewallPlugin/releases)
 for artifact availability. The tag contains the built `dist/cursor-hook.js`, so
 the installer writes a lean copy into Cursor's local plugin directory without
-installing dependencies or rebuilding. Node.js 22 or newer is required:
+installing dependencies or rebuilding. Node.js 22 or newer is required. Cursor must allow local plugin imports. On Enterprise, local imports default to off and an administrator manages the setting. See [Cursor's local plugin instructions](https://cursor.com/docs/plugins#test-plugins-locally).
+
+For v0.3.6, use the bundled installer below. It copies the prebuilt hook without the dependency install and rebuild shown in the original release archive.
 
 ```sh
 git clone --branch v0.3.6 --depth 1 https://github.com/Silmaril-Security/CursorFirewallPlugin.git
