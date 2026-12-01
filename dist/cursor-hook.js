@@ -370,6 +370,7 @@ var init_pending = __esm({
         }
       }
       acquire(signal) {
+        signal?.throwIfAborted();
         if (this.running < this.maxConcurrent) {
           this.running++;
           return Promise.resolve();
@@ -430,12 +431,59 @@ var init_pending = __esm({
           throw landed.failure;
         }
       }
+      /** True when every verdict in every scope has passed. */
+      idle() {
+        return [...this.scopes.values()].every((verdicts) => verdicts.every((verdict) => verdict.passed));
+      }
+      /** Resolve once every verdict known now has settled, whether it passed or failed. */
+      async settled() {
+        await Promise.allSettled([...this.scopes.values()].flat().map((verdict) => verdict.promise));
+      }
       /** Forget a scope once its execution has ended. */
       drop(scope) {
         this.scopes.delete(scope);
       }
       clear() {
         this.scopes.clear();
+      }
+    };
+  }
+});
+async function digest(text) {
+  const bytes = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+async function verdictKey(message, threadId, mode) {
+  if (!threadId || !message.id) return void 0;
+  try {
+    return JSON.stringify([threadId, message.id, await digest(JSON.stringify([message.content, message.additional_kwargs])), mode]);
+  } catch {
+    return void 0;
+  }
+}
+var REMEMBERED_LIMIT;
+var Remembered;
+var init_verdicts = __esm({
+  "src/verdicts.ts"() {
+    "use strict";
+    REMEMBERED_LIMIT = 1024;
+    Remembered = class {
+      entries = /* @__PURE__ */ new Map();
+      get(key) {
+        if (key === void 0 || !this.entries.has(key)) return void 0;
+        const value = this.entries.get(key);
+        this.set(key, value);
+        return value;
+      }
+      set(key, value) {
+        this.entries.delete(key);
+        this.entries.set(key, value);
+        while (this.entries.size > REMEMBERED_LIMIT) this.entries.delete(this.entries.keys().next().value);
+      }
+      take(key) {
+        const value = this.entries.get(key);
+        this.entries.delete(key);
+        return value;
       }
     };
   }
@@ -653,7 +701,7 @@ function findLastUserMessage2(messages) {
 async function createLangChainHandler(firewall, options = {}) {
   return buildLangChainHandler(firewall, options);
 }
-async function buildLangChainHandler(firewall, options, boundIdentity) {
+async function buildLangChainHandler(firewall, options, boundIdentity, hold) {
   rejectConversationOptions(options);
   const { ensureConfig } = await import("@langchain/core/runnables");
   const threads = new RunThreadIdentity(boundIdentity, () => ensureConfig());
@@ -687,7 +735,7 @@ async function buildLangChainHandler(firewall, options, boundIdentity) {
     }
   };
   const parallel = options.parallel ?? false;
-  const background = requestedMode === "shadow" && failOpen;
+  const background = (requestedMode === "shadow" || requestedMode === "warn") && failOpen;
   const report = (result, text, hookLabel, runId, toolName) => {
     const blocked = result.action !== "allow";
     const effectiveMode2 = requestedMode ?? result.mode ?? "block";
@@ -724,11 +772,19 @@ async function buildLangChainHandler(firewall, options, boundIdentity) {
         throw err;
       }
       logger("classification failed, allowing prompt through", err);
-      return;
+      return false;
     }
     report(result, text, hookLabel, runId, toolName);
+    return true;
   };
   const settle = (runId) => deferred.join(threads.root(runId));
+  const holdModelStart = () => {
+    let started = () => void 0;
+    hold?.add(HOLD, new Promise((resolve) => {
+      started = resolve;
+    }));
+    return started;
+  };
   const settleRoot = async (runId) => {
     if (threads.root(runId) === runId) {
       await settle(runId);
@@ -742,7 +798,7 @@ async function buildLangChainHandler(firewall, options, boundIdentity) {
       throw error;
     }
   };
-  const classify = async (text, hook, runId, toolName) => {
+  const classify = async (text, hook, runId, toolName, onAllowed) => {
     const request = {
       hook,
       metadata: {
@@ -753,18 +809,23 @@ async function buildLangChainHandler(firewall, options, boundIdentity) {
       ...toolName !== void 0 ? { toolName } : {}
     };
     const conversation = conversationId(request.metadata);
-    const check = () => classifyEvent(text, hook, runId, request, toolName);
+    const check = async () => {
+      if (await classifyEvent(text, hook, runId, request, toolName)) onAllowed?.();
+    };
     try {
       if (background) {
         void firewall.observe(text, request).then((result) => {
           if (result !== void 0) {
             report(result, text, hook, runId, toolName);
+            onAllowed?.();
           }
         });
       } else if (!parallel) {
         await check();
       } else if (DEFERRED_LABELS.has(hook)) {
-        deferred.add(threads.root(runId), firewall.pending.submit(check, conversation));
+        const verdict = firewall.pending.submit(check, conversation);
+        deferred.add(threads.root(runId), verdict);
+        hold?.add(HOLD, verdict);
       } else {
         await settle(runId);
         await firewall.pending.submit(check, conversation);
@@ -824,7 +885,7 @@ async function buildLangChainHandler(firewall, options, boundIdentity) {
     async handleAgentEnd() {
     }
     async handleLLMNewToken(_token, _idx, runId) {
-      checkLanded(runId);
+      if (hold === void 0) checkLanded(runId);
       return this.getRunById(runId) ?? this._createRunForLLMStart(serialized(void 0, "llm"), [], runId);
     }
     capture(runId, parentRunId, metadata) {
@@ -866,6 +927,14 @@ async function buildLangChainHandler(firewall, options, boundIdentity) {
       return super._createRunForRetrieverStart(...args);
     }
     async handleChatModelStart(llm, messages, runId, parentRunId, extraParams, tags, metadata) {
+      const started = holdModelStart();
+      try {
+        return await this.startChatModel(llm, messages, runId, parentRunId, extraParams, tags, metadata);
+      } finally {
+        started();
+      }
+    }
+    async startChatModel(llm, messages, runId, parentRunId, extraParams, tags, metadata) {
       const batches = messages;
       const run = this.getRunById(runId) ?? this._createRunForChatModelStart(
         serialized(llm, "chat_model"),
@@ -879,25 +948,35 @@ async function buildLangChainHandler(firewall, options, boundIdentity) {
       if (enabledHooks.has(FirewallHook.CHAT_MODEL_START)) {
         const lastUser = findLastUserMessage2(batches.flat());
         const text = lastUser ? extractMessageText(lastUser.content).trim() : "";
-        if (text) await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.CHAT_MODEL_START], runId);
+        const key = lastUser === void 0 ? void 0 : await verdictKey(lastUser, threads.get(runId), requestedMode);
+        if (text && firewall.verdicts.get(key) !== false) {
+          await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.CHAT_MODEL_START], runId, void 0, () => {
+            if (key !== void 0) firewall.verdicts.set(key, false);
+          });
+        }
       }
       return run;
     }
     async handleLLMStart(llm, prompts, runId, parentRunId, extraParams, tags, metadata) {
-      const run = this.getRunById(runId) ?? this._createRunForLLMStart(
-        serialized(llm, "llm"),
-        prompts,
-        runId,
-        parentRunId,
-        extraParams,
-        tags,
-        metadata
-      );
-      if (enabledHooks.has(FirewallHook.LLM_START)) {
-        const text = extractTextFromPrompts(prompts);
-        if (text) await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.LLM_START], runId);
+      const started = holdModelStart();
+      try {
+        const run = this.getRunById(runId) ?? this._createRunForLLMStart(
+          serialized(llm, "llm"),
+          prompts,
+          runId,
+          parentRunId,
+          extraParams,
+          tags,
+          metadata
+        );
+        if (enabledHooks.has(FirewallHook.LLM_START)) {
+          const text = extractTextFromPrompts(prompts);
+          if (text) await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.LLM_START], runId);
+        }
+        return run;
+      } finally {
+        started();
       }
-      return run;
     }
     async handleToolStart(tool, inputStr, runId, parentRunId, tags, metadata) {
       const run = this.getRunById(runId) ?? this._createRunForToolStart(
@@ -1020,7 +1099,45 @@ async function buildLangChainHandler(firewall, options, boundIdentity) {
     handler.finishRun(runId);
   };
   handlerCleanups.set(handler, () => handler.finishAll());
+  if (hold !== void 0) handlerHolds.set(handler, hold);
   return handler;
+}
+async function* withheld(upstream, holds) {
+  const iterator = upstream[Symbol.asyncIterator]();
+  const buffer = [];
+  const pull = () => {
+    const pending = iterator.next();
+    pending.catch(() => void 0);
+    return pending;
+  };
+  let next = pull();
+  try {
+    for (; ; ) {
+      let step;
+      if (buffer.length > 0) {
+        for (const hold of holds) hold.check(HOLD);
+        if (holds.every((hold) => hold.idle())) {
+          yield* buffer.splice(0);
+          continue;
+        }
+        if (buffer.length >= MAX_WITHHELD_CHUNKS) {
+          await Promise.all(holds.map((hold) => hold.settled()));
+          continue;
+        }
+        step = await Promise.race([next, Promise.all(holds.map((hold) => hold.settled())).then(() => void 0)]);
+        if (step === void 0) continue;
+      } else {
+        step = await next;
+      }
+      if (step.done) break;
+      buffer.push(step.value);
+      next = pull();
+    }
+    for (const hold of holds) await hold.join(HOLD);
+    yield* buffer;
+  } finally {
+    await iterator.return?.();
+  }
 }
 async function protectLangChainRunnable(firewall, runnable, options = {}) {
   rejectConversationOptions(options);
@@ -1030,7 +1147,7 @@ async function protectLangChainRunnable(firewall, runnable, options = {}) {
     const effective = ensureConfig(config);
     const handler = await buildLangChainHandler(firewall, options, {
       threadId: validThreadId(effective.configurable?.thread_id)
-    });
+    }, new Deferred());
     return { callbacks: [handler] };
   }];
   class ProtectedBinding extends RunnableBinding {
@@ -1043,9 +1160,13 @@ async function protectLangChainRunnable(firewall, runnable, options = {}) {
       });
       const scoped = new RunnableBinding({ bound: this.bound, config: this.config, configFactories: scopedFactories });
       const config = await scoped._mergeConfig(...configs);
-      return { config, dispose: () => {
-        for (const handler of created) handlerCleanups.get(handler)?.();
-      } };
+      return {
+        config,
+        holds: created.flatMap((handler) => handlerHolds.get(handler) ?? []),
+        dispose: () => {
+          for (const handler of created) handlerCleanups.get(handler)?.();
+        }
+      };
     }
     async invoke(input, options2) {
       const scoped = await this.scopedConfig(options2, this.kwargs);
@@ -1066,7 +1187,7 @@ async function protectLangChainRunnable(firewall, runnable, options = {}) {
       }
       const managed = async function* () {
         try {
-          yield* upstream;
+          yield* withheld(upstream, scoped.holds);
         } finally {
           scoped.dispose();
         }
@@ -1122,6 +1243,9 @@ async function protectLangChainRunnable(firewall, runnable, options = {}) {
   return new ComposableBinding({ bound: installBoundary(runnable), config: {} });
 }
 var handlerCleanups;
+var handlerHolds;
+var HOLD;
+var MAX_WITHHELD_CHUNKS;
 var USER_ROLES;
 var DEFERRED_LABELS;
 var init_langchain = __esm({
@@ -1133,7 +1257,11 @@ var init_langchain = __esm({
     init_pending();
     init_extract();
     init_thread_identity();
+    init_verdicts();
     handlerCleanups = /* @__PURE__ */ new WeakMap();
+    handlerHolds = /* @__PURE__ */ new WeakMap();
+    HOLD = "invocation";
+    MAX_WITHHELD_CHUNKS = 1024;
     USER_ROLES = /* @__PURE__ */ new Set(["human", "user"]);
     DEFERRED_LABELS = /* @__PURE__ */ new Set([
       HookLabel.USER_INPUT,
@@ -1222,20 +1350,28 @@ function createMiddleware(firewall, options = {}) {
   const scanOutput = options.scanOutput ?? true;
   const parallel = options.parallel ?? false;
   const requestedMode = validateMode(options.mode) ?? (options.shadowMode === void 0 ? firewall.mode : options.shadowMode ? "shadow" : "block");
+  const background = (requestedMode === "shadow" || requestedMode === "warn") && options.failOpen !== false;
   const classifyOrBlock = async (text, hook, context = { toolName: void 0, toolCallId: void 0 }) => {
     if (!text.trim()) {
       return;
     }
+    const { toolName } = context;
+    const request = {
+      hook,
+      ...toolName !== void 0 ? { toolName } : {},
+      ...requestedMode !== void 0 ? { mode: requestedMode } : {}
+    };
+    if (background) {
+      void firewall.observe(text, request).then((result) => {
+        if (result !== void 0) report(result, text, hook, context);
+      }).catch((error) => reportBackground("onClassify callback threw", error));
+      return;
+    }
+    const classify = () => firewall.classify(text, request);
+    report(await (parallel ? firewall.pending.submit(classify) : classify()), text, hook, context);
+  };
+  const report = (result, text, hook, context) => {
     const { toolName, toolCallId } = context;
-    const classify = () => firewall.classify(
-      text,
-      {
-        hook,
-        ...toolName !== void 0 ? { toolName } : {},
-        ...requestedMode !== void 0 ? { mode: requestedMode } : {}
-      }
-    );
-    const result = await (parallel ? firewall.pending.submit(classify) : classify());
     const blocked = result.action !== "allow";
     const effectiveMode2 = requestedMode ?? result.mode ?? "block";
     const commonEventFields = {
@@ -1398,6 +1534,7 @@ function sanitizeText(text) {
   }
   return out;
 }
+init_verdicts();
 var PYTHON_NONBLANK = /[^\p{White_Space}\u001c-\u001f]/u;
 function isPythonNonblankString(value) {
   return typeof value === "string" && PYTHON_NONBLANK.test(value);
@@ -1764,6 +1901,32 @@ function createAttemptSignal(timeoutMs, callerSignal) {
     }
   };
 }
+function linkCaller(callerSignal, controller) {
+  if (callerSignal === void 0) {
+    return { until: (work) => Promise.resolve(work), run: (callback) => callback(), dispose: () => void 0 };
+  }
+  let onAbort = () => void 0;
+  const cancelled = new Promise((_resolve, reject) => {
+    onAbort = () => {
+      reject(callerSignal.reason);
+      controller.abort(callerSignal.reason);
+    };
+  });
+  cancelled.catch(() => void 0);
+  callerSignal.addEventListener("abort", onAbort, { once: true });
+  return {
+    until: (work) => Promise.race([work, cancelled]),
+    run: (callback) => {
+      try {
+        return callback();
+      } catch (error) {
+        callerSignal.throwIfAborted();
+        throw error;
+      }
+    },
+    dispose: () => callerSignal.removeEventListener("abort", onAbort)
+  };
+}
 function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -1790,6 +1953,8 @@ var Firewall = class {
   review;
   /** @internal Shared by adapters so one conversation keeps a single send order. */
   pending;
+  /** @internal Verdicts adapters remember per thread and message, shared across invocations on this client. */
+  verdicts = new Remembered();
   headers;
   endpoints;
   version1Only = false;
@@ -1830,45 +1995,66 @@ var Firewall = class {
   }
   /**
    * Run an operation while its input is classified and withhold a blocked result.
-   * The operation's signal aborts when a block arrives before it finishes.
+   * The operation's signal aborts when a block arrives before it finishes, and
+   * when the caller's `signal` aborts at any point before `protect()` settles.
    */
   async protect(operation, options) {
     const { text, output, ...request } = options;
     const requestedMode = validateMode(options.mode) ?? this.mode;
+    const callerSignal = request.signal;
+    callerSignal?.throwIfAborted();
     const controller = new AbortController();
-    if (requestedMode === "shadow" || requestedMode === "warn") {
-      const observed = this.observable(request);
-      if (observed !== void 0) {
-        void this.background(text, observed);
+    const caller = linkCaller(callerSignal, controller);
+    try {
+      if (requestedMode === "shadow" || requestedMode === "warn") {
+        const observed = this.observable(request);
+        if (observed !== void 0) {
+          void this.background(text, observed);
+        }
+        const result2 = await caller.until(caller.run(() => operation(controller.signal)));
+        callerSignal?.throwIfAborted();
+        if (observed !== void 0 && output !== void 0) {
+          const generated = caller.run(() => output(result2));
+          callerSignal?.throwIfAborted();
+          void this.background(generated, outputRequest(observed));
+        }
+        return result2;
       }
-      const result2 = await operation(controller.signal);
-      if (observed !== void 0 && output !== void 0) {
-        void this.background(output(result2), outputRequest(observed));
+      const input = snapshotRequest(request);
+      const conversation = conversationId(input.metadata);
+      const outputOptions = outputRequest(input);
+      const verdict = this.pending.submit(() => this.enforce(text, input), conversation, input.signal);
+      const [, result] = await caller.until(Promise.all([
+        verdict.catch((error) => {
+          controller.abort(error);
+          throw error;
+        }),
+        Promise.resolve().then(() => {
+          callerSignal?.throwIfAborted();
+          return operation(controller.signal);
+        })
+      ]));
+      callerSignal?.throwIfAborted();
+      if (output !== void 0) {
+        const generated = caller.run(() => output(result));
+        callerSignal?.throwIfAborted();
+        await caller.until(this.pending.submit(
+          () => this.enforce(generated, outputOptions),
+          conversation,
+          input.signal
+        ));
       }
-      return result2;
+      return result;
+    } finally {
+      caller.dispose();
     }
-    const input = snapshotRequest(request);
-    const conversation = conversationId(input.metadata);
-    const outputOptions = outputRequest(input);
-    const verdict = this.pending.submit(() => this.enforce(text, input), conversation, input.signal);
-    const [, result] = await Promise.all([
-      verdict.catch((error) => {
-        controller.abort(error);
-        throw error;
-      }),
-      Promise.resolve().then(() => operation(controller.signal))
-    ]);
-    if (output !== void 0) {
-      const generated = output(result);
-      await this.pending.submit(
-        () => this.enforce(generated, outputOptions),
-        conversation,
-        input.signal
-      );
-    }
-    return result;
   }
-  /** Wait for classifications still running in the background. */
+  /**
+   * Wait for every check queued on this client, foreground or background.
+   * `protect()` and the parallel or background checks of framework adapters are
+   * queued. Direct `classify()` and `classifyBatch()` calls are not, and the
+   * operation that `protect()` runs is not awaited.
+   */
   flush() {
     return this.pending.drain();
   }
