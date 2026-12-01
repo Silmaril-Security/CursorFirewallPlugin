@@ -118,6 +118,23 @@ test("overlapping interrupted replacements restore one previous plugin and disca
   for (const backup of leftovers) await assert.rejects(lstat(backup), { code: "ENOENT" });
 });
 
+test("concurrent recoveries restore one previous plugin without tripping over each other", async (t) => {
+  const escaping = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-escaping-"));
+  t.after(() => rm(escaping, { recursive: true, force: true }));
+  await writeFile(path.join(escaping, "package.json"), JSON.stringify({ files: ["../outside"] }), "utf8");
+  for (let round = 0; round < 10; round += 1) {
+    const { root, leftovers, destination } = await interruptedInstall(t, { published: false, backups: 4 });
+    const outcomes = await Promise.allSettled(Array.from({ length: 8 }, () =>
+      installLocalPlugin({ sourceRoot: escaping, localPluginsRoot: root })));
+    for (const outcome of outcomes) {
+      assert.equal(outcome.status, "rejected");
+      assert.match(outcome.reason.message, /escapes source root/);
+    }
+    assert.equal(await readFile(path.join(destination, "previous.txt"), "utf8"), "previous");
+    for (const backup of leftovers) await assert.rejects(lstat(backup), { code: "ENOENT" });
+  }
+});
+
 test("a replacement interrupted after publishing discards the leftover previous plugin", async (t) => {
   const { root, backup, destination } = await interruptedInstall(t, { published: true });
 
