@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 
 const PLUGIN_DIRECTORY_NAME = "silmaril-firewall";
 const BACKUP_PREFIX = `.${PLUGIN_DIRECTORY_NAME}-previous-`;
+const DISCARD_PREFIX = `.${PLUGIN_DIRECTORY_NAME}-discarded-`;
+const RECOVERY_RACES = new Set(["ENOENT", "ENOTEMPTY", "EEXIST"]);
 const PORTABLE_HOOK_COMMAND = 'node "$CURSOR_PLUGIN_ROOT/dist/cursor-hook.js"';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -50,16 +52,43 @@ export async function installLocalPlugin({
 }
 
 async function recoverInterruptedReplacements(localPluginsRoot, target) {
-  const backups = await Promise.all((await readdir(localPluginsRoot))
+  const names = await readdir(localPluginsRoot);
+  const backups = (await Promise.all(names
     .filter((name) => name.startsWith(BACKUP_PREFIX))
     .map(async (name) => {
       const backup = path.join(localPluginsRoot, name);
-      return { backup, changed: (await lstat(backup)).ctimeMs };
-    }));
-  backups.sort((left, right) => right.changed - left.changed);
-  const leftovers = backups.map(({ backup }) => backup);
-  if (leftovers.length > 0 && !(await exists(target))) await rename(leftovers.shift(), target);
-  await Promise.all(leftovers.map((backup) => rm(backup, { recursive: true, force: true })));
+      const metadata = await presentMetadata(backup);
+      return metadata && { backup, changed: metadata.ctimeMs };
+    })))
+    .filter(Boolean)
+    .sort((left, right) => right.changed - left.changed)
+    .map(({ backup }) => backup);
+  let restored;
+  for (const backup of backups) {
+    if (await exists(target)) break;
+    try {
+      await rename(backup, target);
+      restored = backup;
+    } catch (error) {
+      if (!RECOVERY_RACES.has(error?.code)) throw error;
+    }
+  }
+  const leftovers = [
+    ...backups.filter((backup) => backup !== restored),
+    ...names.filter((name) => name.startsWith(DISCARD_PREFIX)).map((name) => path.join(localPluginsRoot, name)),
+  ];
+  await Promise.all(leftovers.map((leftover) => discard(localPluginsRoot, leftover)));
+}
+
+async function discard(localPluginsRoot, leftover) {
+  const claimed = path.join(localPluginsRoot, `${DISCARD_PREFIX}${randomUUID()}`);
+  try {
+    await rename(leftover, claimed);
+  } catch (error) {
+    if (error?.code === "ENOENT") return;
+    throw error;
+  }
+  await rm(claimed, { recursive: true, force: true });
 }
 
 async function rewriteLocalHookCommands(staging, target) {
@@ -105,14 +134,17 @@ async function rejectSymbolicLinks(root) {
   }
 }
 
-async function exists(candidate) {
+async function presentMetadata(candidate) {
   try {
-    await lstat(candidate);
-    return true;
+    return await lstat(candidate);
   } catch (error) {
-    if (error?.code === "ENOENT") return false;
+    if (error?.code === "ENOENT") return undefined;
     throw error;
   }
+}
+
+async function exists(candidate) {
+  return await presentMetadata(candidate) !== undefined;
 }
 
 async function isDirectInvocation() {
