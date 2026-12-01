@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { lstat, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -74,6 +74,56 @@ test("local installer replaces an out-of-tree symlink without touching its sourc
   assert.equal((await lstat(destination)).isDirectory(), true);
   assert.equal((await lstat(destination)).isSymbolicLink(), false);
   assert.equal(await readFile(sentinel, "utf8"), "preserved");
+});
+
+async function interruptedInstall(t, { published, backups = 1 }) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-interrupted-install-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  if (published) await installLocalPlugin({ sourceRoot, localPluginsRoot: root });
+  const leftovers = [];
+  for (let index = 0; index < backups; index += 1) {
+    const backup = path.join(root, `.silmaril-firewall-previous-${index}`);
+    await mkdir(backup);
+    await writeFile(path.join(backup, "previous.txt"), "previous", "utf8");
+    leftovers.push(backup);
+  }
+  return { root, backup: leftovers[0], leftovers, destination: path.join(root, "silmaril-firewall") };
+}
+
+async function failInstall(t, root) {
+  const unbuildable = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-unbuildable-"));
+  t.after(() => rm(unbuildable, { recursive: true, force: true }));
+  await writeFile(path.join(unbuildable, "package.json"), JSON.stringify({ files: ["dist"] }), "utf8");
+  await assert.rejects(installLocalPlugin({ sourceRoot: unbuildable, localPluginsRoot: root }), { code: "ENOENT" });
+}
+
+test("a replacement interrupted between its renames restores the previous plugin on the next run", async (t) => {
+  const { root, backup, destination } = await interruptedInstall(t, { published: false });
+
+  await failInstall(t, root);
+  assert.equal(await readFile(path.join(destination, "previous.txt"), "utf8"), "previous");
+  await assert.rejects(lstat(backup), { code: "ENOENT" });
+
+  await installLocalPlugin({ sourceRoot, localPluginsRoot: root });
+  assert.equal((await stat(path.join(destination, "dist", "cursor-hook.js"))).isFile(), true);
+  await assert.rejects(stat(path.join(destination, "previous.txt")), { code: "ENOENT" });
+  await assert.rejects(lstat(backup), { code: "ENOENT" });
+});
+
+test("overlapping interrupted replacements restore one previous plugin and discard the rest", async (t) => {
+  const { root, leftovers, destination } = await interruptedInstall(t, { published: false, backups: 2 });
+
+  await failInstall(t, root);
+  assert.equal(await readFile(path.join(destination, "previous.txt"), "utf8"), "previous");
+  for (const backup of leftovers) await assert.rejects(lstat(backup), { code: "ENOENT" });
+});
+
+test("a replacement interrupted after publishing discards the leftover previous plugin", async (t) => {
+  const { root, backup, destination } = await interruptedInstall(t, { published: true });
+
+  await installLocalPlugin({ sourceRoot, localPluginsRoot: root });
+  assert.equal((await stat(path.join(destination, "dist", "cursor-hook.js"))).isFile(), true);
+  await assert.rejects(lstat(backup), { code: "ENOENT" });
 });
 
 test("installed stop hooks execute from an unrelated workspace with spaces in the plugin path", async () => {

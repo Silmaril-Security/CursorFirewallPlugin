@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PLUGIN_DIRECTORY_NAME = "silmaril-firewall";
+const BACKUP_PREFIX = `.${PLUGIN_DIRECTORY_NAME}-previous-`;
 const PORTABLE_HOOK_COMMAND = 'node "$CURSOR_PLUGIN_ROOT/dist/cursor-hook.js"';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -15,10 +16,11 @@ export async function installLocalPlugin({
   const packageManifest = JSON.parse(await readFile(path.join(sourceRoot, "package.json"), "utf8"));
   const packageEntries = ["package.json", ...packageManifest.files];
   const target = path.resolve(localPluginsRoot, PLUGIN_DIRECTORY_NAME);
+  const backup = path.join(localPluginsRoot, `${BACKUP_PREFIX}${randomUUID()}`);
 
   await mkdir(localPluginsRoot, { recursive: true });
+  await recoverInterruptedReplacements(localPluginsRoot, target);
   const staging = await mkdtemp(path.join(localPluginsRoot, `.${PLUGIN_DIRECTORY_NAME}-staging-`));
-  const backup = path.join(localPluginsRoot, `.${PLUGIN_DIRECTORY_NAME}-previous-${randomUUID()}`);
   let movedExisting = false;
 
   try {
@@ -45,6 +47,19 @@ export async function installLocalPlugin({
     }
     throw error;
   }
+}
+
+async function recoverInterruptedReplacements(localPluginsRoot, target) {
+  const backups = await Promise.all((await readdir(localPluginsRoot))
+    .filter((name) => name.startsWith(BACKUP_PREFIX))
+    .map(async (name) => {
+      const backup = path.join(localPluginsRoot, name);
+      return { backup, changed: (await lstat(backup)).ctimeMs };
+    }));
+  backups.sort((left, right) => right.changed - left.changed);
+  const leftovers = backups.map(({ backup }) => backup);
+  if (leftovers.length > 0 && !(await exists(target))) await rename(leftovers.shift(), target);
+  await Promise.all(leftovers.map((backup) => rm(backup, { recursive: true, force: true })));
 }
 
 async function rewriteLocalHookCommands(staging, target) {

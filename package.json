@@ -1,6 +1,6 @@
 {
   "name": "@silmaril/cursor-firewall-plugin",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "Silmaril Firewall lifecycle protection for Cursor agents and subagents.",
   "type": "module",
   "private": true,
