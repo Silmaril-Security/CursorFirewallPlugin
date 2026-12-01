@@ -68,7 +68,18 @@ async function recoverInterruptedReplacements(localPluginsRoot, target) {
       if (!RECOVERY_RACES.has(error?.code)) throw error;
     }
   }
-  await Promise.all(backups.map((backup) => rm(backup, { recursive: true, force: true })));
+  await Promise.all(backups.map((backup) => discard(localPluginsRoot, backup)));
+}
+
+async function discard(localPluginsRoot, backup) {
+  const claimed = path.join(localPluginsRoot, `.${PLUGIN_DIRECTORY_NAME}-discarded-${randomUUID()}`);
+  try {
+    await rename(backup, claimed);
+  } catch (error) {
+    if (error?.code === "ENOENT") return;
+    throw error;
+  }
+  await rm(claimed, { recursive: true, force: true });
 }
 
 async function rewriteLocalHookCommands(staging, target) {
