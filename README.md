@@ -20,7 +20,7 @@ cd CursorFirewallPlugin
 node scripts/install-local.mjs
 ```
 
-Cursor rejects local-plugin symlinks whose targets are outside `~/.cursor/plugins/local`. The installer writes only the packaged runtime, manifests, hooks, skill, and documentation; it excludes `node_modules`, source, and tests. It stages the new copy, moves an existing plugin to `.silmaril-firewall-previous`, and publishes the staged copy with a second rename. If an install stops between those renames, the next run restores the previous plugin before replacing it, or removes the leftover copy once the new plugin is in place.
+Cursor rejects local-plugin symlinks whose targets are outside `~/.cursor/plugins/local`. The installer writes only the packaged runtime, manifests, hooks, skill, and documentation; it excludes `node_modules`, source, and tests. It stages the new copy, moves an existing plugin to a uniquely named `.silmaril-firewall-previous-*` directory, and publishes the staged copy with a second rename. If an install stops between those renames, the next run restores a previous plugin before replacing it, and removes leftover copies once a plugin is in place, so overlapping installs never leave Cursor without one.
 
 Restart Cursor or run **Developer: Reload Window**. Confirm **Silmaril Firewall** appears under **Customize → Plugins** and inspect the Hooks output channel for loading errors.
 

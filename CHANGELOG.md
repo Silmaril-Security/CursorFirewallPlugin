@@ -2,10 +2,10 @@
 
 ## 0.3.7
 
-- Make local installation recoverable. The previous plugin moves to a fixed
-  `.silmaril-firewall-previous` path, and the next run restores it if an
-  install stopped before publishing, or removes it once the new plugin is in
-  place.
+- Make local installation recoverable. Each run first restores a leftover
+  `.silmaril-firewall-previous-*` plugin when none is installed, then removes
+  the remaining leftovers, so an interrupted or overlapping install never
+  leaves Cursor without a plugin.
 - Ship an install guide that copies the prebuilt hook with
   `node scripts/install-local.mjs` and states the local plugin import setting.
   The v0.3.6 archive's guide rebuilt the hook and omitted that setting.
