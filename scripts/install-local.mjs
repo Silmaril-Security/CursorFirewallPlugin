@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -16,9 +15,11 @@ export async function installLocalPlugin({
   const packageEntries = ["package.json", ...packageManifest.files];
   const target = path.resolve(localPluginsRoot, PLUGIN_DIRECTORY_NAME);
 
+  const backup = path.join(localPluginsRoot, `.${PLUGIN_DIRECTORY_NAME}-previous`);
+
   await mkdir(localPluginsRoot, { recursive: true });
+  await recoverInterruptedReplacement(target, backup);
   const staging = await mkdtemp(path.join(localPluginsRoot, `.${PLUGIN_DIRECTORY_NAME}-staging-`));
-  const backup = path.join(localPluginsRoot, `.${PLUGIN_DIRECTORY_NAME}-previous-${randomUUID()}`);
   let movedExisting = false;
 
   try {
@@ -45,6 +46,12 @@ export async function installLocalPlugin({
     }
     throw error;
   }
+}
+
+async function recoverInterruptedReplacement(target, backup) {
+  if (!(await exists(backup))) return;
+  if (await exists(target)) await rm(backup, { recursive: true, force: true });
+  else await rename(backup, target);
 }
 
 async function rewriteLocalHookCommands(staging, target) {

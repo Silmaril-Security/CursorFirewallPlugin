@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.7
+
+- Make local installation recoverable. The previous plugin moves to a fixed
+  `.silmaril-firewall-previous` path, and the next run restores it if an
+  install stopped before publishing, or removes it once the new plugin is in
+  place.
+- Ship an install guide that copies the prebuilt hook with
+  `node scripts/install-local.mjs` and states the local plugin import setting.
+  The v0.3.6 archive's guide rebuilt the hook and omitted that setting.
+
 ## 0.3.6
 
 - Bundle SDK 0.11.0, which names the tenant acceptable-use policy outcome `abuse` and validates verdict scores and thresholds strictly.
