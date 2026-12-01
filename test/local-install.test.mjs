@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -133,6 +133,18 @@ test("concurrent recoveries restore one previous plugin without tripping over ea
     assert.equal(await readFile(path.join(destination, "previous.txt"), "utf8"), "previous");
     for (const backup of leftovers) await assert.rejects(lstat(backup), { code: "ENOENT" });
   }
+});
+
+test("recovery removes a copy left behind by an interrupted discard", async (t) => {
+  const { root, destination } = await interruptedInstall(t, { published: true, backups: 0 });
+  const discarded = path.join(root, ".silmaril-firewall-discarded-interrupted");
+  await mkdir(discarded);
+  await writeFile(path.join(discarded, "previous.txt"), "previous", "utf8");
+
+  await installLocalPlugin({ sourceRoot, localPluginsRoot: root });
+  assert.equal((await stat(path.join(destination, "dist", "cursor-hook.js"))).isFile(), true);
+  await assert.rejects(lstat(discarded), { code: "ENOENT" });
+  assert.deepEqual((await readdir(root)).sort(), ["silmaril-firewall"]);
 });
 
 test("a replacement interrupted after publishing discards the leftover previous plugin", async (t) => {
