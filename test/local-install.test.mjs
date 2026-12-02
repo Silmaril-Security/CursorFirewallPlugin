@@ -135,6 +135,23 @@ test("concurrent recoveries restore one previous plugin without tripping over ea
   }
 });
 
+test("recovery reclaims exited staging owners and preserves live or unowned directories", async (t) => {
+  const { root, destination } = await interruptedInstall(t, { published: false, backups: 0 });
+  const pid = execFileSync(process.execPath, ["-p", "process.pid"], { encoding: "utf8" }).trim();
+  const orphan = path.join(root, `.silmaril-firewall-staging-${pid}-AbCd12`);
+  const active = path.join(root, `.silmaril-firewall-staging-${process.pid}-aBcD34`);
+  const legacy = path.join(root, ".silmaril-firewall-staging-AbCd56");
+  const malformed = path.join(root, `.silmaril-firewall-staging-${pid}-unrecognized`);
+  const survivors = [active, legacy, malformed];
+  await Promise.all([orphan, ...survivors].map((directory) => mkdir(directory)));
+
+  assert.equal(await installLocalPlugin({ sourceRoot, localPluginsRoot: root }), destination);
+  await assert.rejects(lstat(orphan), { code: "ENOENT" });
+  for (const directory of survivors) {
+    assert.equal((await lstat(directory)).isDirectory(), true);
+  }
+});
+
 test("recovery removes a copy left behind by an interrupted discard", async (t) => {
   const { root, destination } = await interruptedInstall(t, { published: true, backups: 0 });
   const discarded = path.join(root, ".silmaril-firewall-discarded-interrupted");
