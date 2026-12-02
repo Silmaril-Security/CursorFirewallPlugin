@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PLUGIN_DIRECTORY_NAME = "silmaril-firewall";
+const STAGING_PREFIX = `.${PLUGIN_DIRECTORY_NAME}-staging-`;
 const BACKUP_PREFIX = `.${PLUGIN_DIRECTORY_NAME}-previous-`;
 const DISCARD_PREFIX = `.${PLUGIN_DIRECTORY_NAME}-discarded-`;
 const RECOVERY_RACES = new Set(["ENOENT", "ENOTEMPTY", "EEXIST"]);
@@ -22,7 +23,7 @@ export async function installLocalPlugin({
 
   await mkdir(localPluginsRoot, { recursive: true });
   await recoverInterruptedReplacements(localPluginsRoot, target);
-  const staging = await mkdtemp(path.join(localPluginsRoot, `.${PLUGIN_DIRECTORY_NAME}-staging-`));
+  const staging = await mkdtemp(path.join(localPluginsRoot, `${STAGING_PREFIX}${process.pid}-`));
   let movedExisting = false;
 
   try {
@@ -75,9 +76,24 @@ async function recoverInterruptedReplacements(localPluginsRoot, target) {
   }
   const leftovers = [
     ...backups.filter((backup) => backup !== restored),
+    ...names.filter(orphanedStaging).map((name) => path.join(localPluginsRoot, name)),
     ...names.filter((name) => name.startsWith(DISCARD_PREFIX)).map((name) => path.join(localPluginsRoot, name)),
   ];
   await Promise.all(leftovers.map((leftover) => discard(localPluginsRoot, leftover)));
+}
+
+function orphanedStaging(name) {
+  if (!name.startsWith(STAGING_PREFIX)) return false;
+  const match = /^([1-9][0-9]*)-[a-zA-Z0-9]{6}$/.exec(name.slice(STAGING_PREFIX.length));
+  if (!match) return false;
+  const pid = Number(match[1]);
+  if (!Number.isInteger(pid) || pid > 0x7fffffff) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error?.code === "ESRCH";
+  }
 }
 
 async function discard(localPluginsRoot, leftover) {
