@@ -1,14 +1,20 @@
 import { randomUUID } from "node:crypto";
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const PLUGIN_DIRECTORY_NAME = "silmaril-firewall";
+const LOCK_DIRECTORY_NAME = `.${PLUGIN_DIRECTORY_NAME}-install-lock`;
+const CLAIM_PREFIX = `.${PLUGIN_DIRECTORY_NAME}-install-claim-`;
 const STAGING_PREFIX = `.${PLUGIN_DIRECTORY_NAME}-staging-`;
 const BACKUP_PREFIX = `.${PLUGIN_DIRECTORY_NAME}-previous-`;
 const DISCARD_PREFIX = `.${PLUGIN_DIRECTORY_NAME}-discarded-`;
 const RECOVERY_RACES = new Set(["ENOENT", "ENOTEMPTY", "EEXIST"]);
+const LOCK_OWNER_PATTERN = /^owner-([1-9][0-9]*)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+const LOCK_POLL_MS = 25;
+const LOCK_TIMEOUT_MS = 30_000;
 const PORTABLE_HOOK_COMMAND = 'node "$CURSOR_PLUGIN_ROOT/dist/cursor-hook.js"';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -19,10 +25,84 @@ export async function installLocalPlugin({
   const packageManifest = JSON.parse(await readFile(path.join(sourceRoot, "package.json"), "utf8"));
   const packageEntries = ["package.json", ...packageManifest.files];
   const target = path.resolve(localPluginsRoot, PLUGIN_DIRECTORY_NAME);
-  const backup = path.join(localPluginsRoot, `${BACKUP_PREFIX}${randomUUID()}`);
 
   await mkdir(localPluginsRoot, { recursive: true });
-  await recoverInterruptedReplacements(localPluginsRoot, target);
+  const release = await acquireInstallLock(localPluginsRoot);
+  try {
+    await recoverInterruptedReplacements(localPluginsRoot, target);
+    await replacePlugin(sourceRoot, packageEntries, localPluginsRoot, target);
+    return target;
+  } finally {
+    await release();
+  }
+}
+
+async function acquireInstallLock(localPluginsRoot) {
+  const lock = path.join(localPluginsRoot, LOCK_DIRECTORY_NAME);
+  const owner = `owner-${process.pid}-${randomUUID()}`;
+  const claim = await mkdtemp(path.join(localPluginsRoot, `${CLAIM_PREFIX}${process.pid}-`));
+  const deadline = performance.now() + LOCK_TIMEOUT_MS;
+  let acquired = false;
+  try {
+    await writeFile(path.join(claim, owner), `${process.pid}\n`, { flag: "wx" });
+    while (true) {
+      try {
+        // The atomic rename can replace an empty lock directory, but never a live, non-empty one.
+        await rename(claim, lock);
+        acquired = true;
+        return () => removeLockOwner(lock, owner);
+      } catch (error) {
+        const code = error?.code;
+        // Windows can report access denied when the rename destination is already a directory.
+        const windowsCollision = process.platform === "win32" && (code === "EPERM" || code === "EACCES");
+        if (!RECOVERY_RACES.has(code) && !windowsCollision) throw error;
+      }
+
+      await recoverInstallLock(lock);
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw new Error(`Timed out waiting for the local plugin install lock: ${lock}`);
+      await delay(Math.min(LOCK_POLL_MS, remaining));
+    }
+  } finally {
+    if (!acquired) await rm(claim, { recursive: true, force: true });
+  }
+}
+
+async function recoverInstallLock(lock) {
+  let names;
+  try {
+    names = await readdir(lock);
+  } catch (error) {
+    if (error?.code === "ENOENT") return;
+    throw error;
+  }
+  if (names.length === 0) {
+    await removeLockOwner(lock);
+  } else if (names.length === 1) {
+    const [owner] = names;
+    const match = LOCK_OWNER_PATTERN.exec(owner);
+    if (match && exitedPid(match[1])) await removeLockOwner(lock, owner);
+  }
+}
+
+async function removeLockOwner(lock, owner) {
+  if (owner !== undefined) {
+    try {
+      await unlink(path.join(lock, owner));
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+  }
+  // Another installer may have acquired the lock since unlink. Never remove its marker.
+  try {
+    await rmdir(lock);
+  } catch (error) {
+    if (!RECOVERY_RACES.has(error?.code)) throw error;
+  }
+}
+
+async function replacePlugin(sourceRoot, packageEntries, localPluginsRoot, target) {
+  const backup = path.join(localPluginsRoot, `${BACKUP_PREFIX}${randomUUID()}`);
   const staging = await mkdtemp(path.join(localPluginsRoot, `${STAGING_PREFIX}${process.pid}-`));
   let movedExisting = false;
 
@@ -42,11 +122,13 @@ export async function installLocalPlugin({
     }
     await rename(staging, target);
     if (movedExisting) await rm(backup, { recursive: true, force: true });
-    return target;
   } catch (error) {
-    await rm(staging, { recursive: true, force: true });
-    if (movedExisting && !(await exists(target)) && await exists(backup)) {
-      await rename(backup, target);
+    try {
+      if (movedExisting && !(await exists(target)) && await exists(backup)) {
+        await rename(backup, target);
+      }
+    } finally {
+      await rm(staging, { recursive: true, force: true });
     }
     throw error;
   }
@@ -76,17 +158,21 @@ async function recoverInterruptedReplacements(localPluginsRoot, target) {
   }
   const leftovers = [
     ...backups.filter((backup) => backup !== restored),
-    ...names.filter(orphanedStaging).map((name) => path.join(localPluginsRoot, name)),
+    ...names.filter((name) => orphanedDirectory(name, STAGING_PREFIX) || orphanedDirectory(name, CLAIM_PREFIX))
+      .map((name) => path.join(localPluginsRoot, name)),
     ...names.filter((name) => name.startsWith(DISCARD_PREFIX)).map((name) => path.join(localPluginsRoot, name)),
   ];
-  await Promise.all(leftovers.map((leftover) => discard(localPluginsRoot, leftover)));
+  for (const leftover of leftovers) await discard(localPluginsRoot, leftover);
 }
 
-function orphanedStaging(name) {
-  if (!name.startsWith(STAGING_PREFIX)) return false;
-  const match = /^([1-9][0-9]*)-[a-zA-Z0-9]{6}$/.exec(name.slice(STAGING_PREFIX.length));
-  if (!match) return false;
-  const pid = Number(match[1]);
+function orphanedDirectory(name, prefix) {
+  if (!name.startsWith(prefix)) return false;
+  const match = /^([1-9][0-9]*)-[a-zA-Z0-9]{6}$/.exec(name.slice(prefix.length));
+  return match !== null && exitedPid(match[1]);
+}
+
+function exitedPid(value) {
+  const pid = Number(value);
   if (!Number.isInteger(pid) || pid > 0x7fffffff) return false;
   try {
     process.kill(pid, 0);

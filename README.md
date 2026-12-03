@@ -6,7 +6,7 @@ The plugin classifies host-visible prompts, tool calls, tool results, file reads
 
 ## Install
 
-Package version 0.4.0 installs from its immutable tag `v0.4.0`. Check the
+Package version 0.4.1 installs from its immutable tag `v0.4.1`. Check the
 repository's [GitHub Releases page](https://github.com/Silmaril-Security/CursorFirewallPlugin/releases)
 for artifact availability. The tag contains the built `dist/cursor-hook.js`, so
 the installer writes a lean copy into Cursor's local plugin directory without
@@ -15,12 +15,12 @@ installing dependencies or rebuilding. Node.js 22 or newer is required. Cursor m
 Use the bundled installer below. It copies the prebuilt hook without installing dependencies or rebuilding. The guide inside the v0.3.6 archive runs `npm ci` and `npm run install:local`, which rebuild the shipped hook, and omits the local import setting, so follow this guide for any release.
 
 ```sh
-git clone --branch v0.4.0 --depth 1 https://github.com/Silmaril-Security/CursorFirewallPlugin.git
+git clone --branch v0.4.1 --depth 1 https://github.com/Silmaril-Security/CursorFirewallPlugin.git
 cd CursorFirewallPlugin
 node scripts/install-local.mjs
 ```
 
-Cursor rejects local-plugin symlinks whose targets are outside `~/.cursor/plugins/local`. The installer writes only the packaged runtime, manifests, hooks, skill, and documentation; it excludes `node_modules`, source, and tests. It stages the new copy, moves an existing plugin to a uniquely named `.silmaril-firewall-previous-*` directory, and publishes the staged copy with a second rename. If an install stops between those renames, the next run restores a previous plugin before replacing it, and removes leftover copies once a plugin is in place, so overlapping installs never leave Cursor without one.
+Cursor rejects local-plugin symlinks whose targets are outside `~/.cursor/plugins/local`. The installer writes only the packaged runtime, manifests, hooks, skill, and documentation; it excludes `node_modules`, source, and tests. A filesystem lock in the local plugin directory serializes recovery and replacement across installer processes. Installers wait up to 30 seconds for the lock and can reclaim it if its owner has exited. While holding the lock, the installer stages the new copy, moves an existing plugin to a uniquely named `.silmaril-firewall-previous-*` directory, and publishes the staged copy as a real directory with a second rename. The plugin path may be briefly absent between those renames. If an install stops in that gap, the next run restores a previous plugin before replacing it and removes abandoned copies.
 
 Restart Cursor or run **Developer: Reload Window**. Confirm **Silmaril Firewall** appears under **Customize → Plugins** and inspect the Hooks output channel for loading errors.
 
