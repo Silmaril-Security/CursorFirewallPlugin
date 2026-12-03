@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+- Serialize local plugin replacement across concurrent installer processes and recover interrupted replacements.
+
 ## 0.4.0
 
 - Bundle SDK 1.0.0, which calls `/v2/classify` and falls back to `/classify` on deployments that predate it. Configuration is unchanged.

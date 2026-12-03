@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import { installLocalPlugin } from "../scripts/install-local.mjs";
 import { withMockClassifier } from "./mock-classifier.mjs";
 
 const sourceRoot = fileURLToPath(new URL("..", import.meta.url));
+const execFileAsync = promisify(execFile);
 
 function runPackagedCommand(command, input, options) {
   return new Promise((resolve, reject) => {
@@ -48,8 +52,9 @@ test("running the installer through a directory alias installs the packaged hook
   );
 });
 
-test("local installer creates a lean non-symlinked Cursor plugin", async () => {
+test("local installer creates a lean non-symlinked Cursor plugin", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-install-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
   const destination = await installLocalPlugin({ sourceRoot, localPluginsRoot: root });
 
   assert.equal((await lstat(destination)).isDirectory(), true);
@@ -61,9 +66,11 @@ test("local installer creates a lean non-symlinked Cursor plugin", async () => {
   await assert.rejects(stat(path.join(destination, "test")), { code: "ENOENT" });
 });
 
-test("local installer replaces an out-of-tree symlink without touching its source", async () => {
+test("local installer replaces an out-of-tree symlink without touching its source", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-symlink-install-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
   const linkedSource = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-linked-source-"));
+  t.after(() => rm(linkedSource, { recursive: true, force: true }));
   const sentinel = path.join(linkedSource, "sentinel.txt");
   await writeFile(sentinel, "preserved", "utf8");
   const destination = path.join(root, "silmaril-firewall");
@@ -74,6 +81,66 @@ test("local installer replaces an out-of-tree symlink without touching its sourc
   assert.equal((await lstat(destination)).isDirectory(), true);
   assert.equal((await lstat(destination)).isSymbolicLink(), false);
   assert.equal(await readFile(sentinel, "utf8"), "preserved");
+});
+
+async function writeLockOwner(root, pid) {
+  const lock = path.join(root, ".silmaril-firewall-install-lock");
+  await mkdir(lock);
+  const marker = path.join(lock, `owner-${pid}-${randomUUID()}`);
+  await writeFile(marker, `${pid}\n`);
+  return marker;
+}
+
+function exitedChildPid() {
+  return execFileSync(process.execPath, ["-p", "process.pid"], { encoding: "utf8" }).trim();
+}
+
+test("overlapping CLI replacements wait for the live lock and leave one complete plugin", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-overlapping-install-"));
+  const installs = [];
+  t.after(async () => {
+    for (const { child } of installs) child.kill();
+    await Promise.allSettled(installs);
+    await rm(home, { recursive: true, force: true });
+  });
+  const root = path.join(home, ".cursor", "plugins", "local");
+  const destination = path.join(root, "silmaril-firewall");
+  await mkdir(destination, { recursive: true });
+  const previous = path.join(destination, "previous.txt");
+  await writeFile(previous, "installed version");
+  const backup = path.join(root, ".silmaril-firewall-previous-interrupted");
+  await mkdir(backup);
+  const marker = await writeLockOwner(root, process.pid);
+  for (let index = 0; index < 6; index += 1) {
+    installs.push(execFileAsync(process.execPath, [path.join(sourceRoot, "scripts", "install-local.mjs")], {
+      env: { ...process.env, HOME: home, USERPROFILE: home },
+      timeout: 15_000,
+    }));
+  }
+  const outcomes = Promise.allSettled(installs);
+
+  const deadline = performance.now() + 10_000;
+  while (true) {
+    const claims = (await readdir(root)).filter((name) => name.startsWith(".silmaril-firewall-install-claim-"));
+    if (claims.length === installs.length) break;
+    assert.ok(performance.now() < deadline, "all CLI installs should reach the held lock");
+    await delay(10);
+  }
+  assert.equal(await readFile(previous, "utf8"), "installed version");
+  assert.equal((await lstat(backup)).isDirectory(), true);
+  assert.deepEqual(await readdir(path.dirname(marker)), [path.basename(marker)]);
+  await unlink(marker);
+
+  for (const outcome of await outcomes) {
+    assert.equal(outcome.status, "fulfilled", outcome.reason?.message);
+    assert.equal(outcome.value.stdout, `Installed Silmaril Firewall at ${destination}\n`);
+  }
+  assert.equal((await lstat(destination)).isDirectory(), true);
+  assert.deepEqual(
+    await readFile(path.join(destination, "dist", "cursor-hook.js")),
+    await readFile(path.join(sourceRoot, "dist", "cursor-hook.js")),
+  );
+  assert.deepEqual(await readdir(root), ["silmaril-firewall"]);
 });
 
 async function interruptedInstall(t, { published, backups = 1 }) {
@@ -99,10 +166,14 @@ async function failInstall(t, root) {
 
 test("a replacement interrupted between its renames restores the previous plugin on the next run", async (t) => {
   const { root, backup, destination } = await interruptedInstall(t, { published: false });
+  const pid = exitedChildPid();
+  await writeLockOwner(root, pid);
+  const orphanedClaim = path.join(root, `.silmaril-firewall-install-claim-${pid}-AbCd12`);
+  await mkdir(orphanedClaim);
 
   await failInstall(t, root);
   assert.equal(await readFile(path.join(destination, "previous.txt"), "utf8"), "previous");
-  await assert.rejects(lstat(backup), { code: "ENOENT" });
+  assert.deepEqual(await readdir(root), ["silmaril-firewall"]);
 
   await installLocalPlugin({ sourceRoot, localPluginsRoot: root });
   assert.equal((await stat(path.join(destination, "dist", "cursor-hook.js"))).isFile(), true);
@@ -118,12 +189,14 @@ test("overlapping interrupted replacements restore one previous plugin and disca
   for (const backup of leftovers) await assert.rejects(lstat(backup), { code: "ENOENT" });
 });
 
-test("concurrent recoveries restore one previous plugin without tripping over each other", async (t) => {
+test("concurrent recoveries reclaim an exited owner's lock and restore one previous plugin", async (t) => {
   const escaping = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-escaping-"));
   t.after(() => rm(escaping, { recursive: true, force: true }));
   await writeFile(path.join(escaping, "package.json"), JSON.stringify({ files: ["../outside"] }), "utf8");
+  const pid = exitedChildPid();
   for (let round = 0; round < 10; round += 1) {
-    const { root, leftovers, destination } = await interruptedInstall(t, { published: false, backups: 4 });
+    const { root, destination } = await interruptedInstall(t, { published: false, backups: 4 });
+    await writeLockOwner(root, pid);
     const outcomes = await Promise.allSettled(Array.from({ length: 8 }, () =>
       installLocalPlugin({ sourceRoot: escaping, localPluginsRoot: root })));
     for (const outcome of outcomes) {
@@ -131,13 +204,13 @@ test("concurrent recoveries restore one previous plugin without tripping over ea
       assert.match(outcome.reason.message, /escapes source root/);
     }
     assert.equal(await readFile(path.join(destination, "previous.txt"), "utf8"), "previous");
-    for (const backup of leftovers) await assert.rejects(lstat(backup), { code: "ENOENT" });
+    assert.deepEqual(await readdir(root), ["silmaril-firewall"]);
   }
 });
 
 test("recovery reclaims exited staging owners and preserves live or unowned directories", async (t) => {
   const { root, destination } = await interruptedInstall(t, { published: false, backups: 0 });
-  const pid = execFileSync(process.execPath, ["-p", "process.pid"], { encoding: "utf8" }).trim();
+  const pid = exitedChildPid();
   const orphan = path.join(root, `.silmaril-firewall-staging-${pid}-AbCd12`);
   const active = path.join(root, `.silmaril-firewall-staging-${process.pid}-aBcD34`);
   const legacy = path.join(root, ".silmaril-firewall-staging-AbCd56");
@@ -172,9 +245,11 @@ test("a replacement interrupted after publishing discards the leftover previous 
   await assert.rejects(lstat(backup), { code: "ENOENT" });
 });
 
-test("installed stop hooks execute from an unrelated workspace with spaces in the plugin path", async () => {
+test("installed stop hooks execute from an unrelated workspace with spaces in the plugin path", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "silmaril cursor plugins "));
+  t.after(() => rm(root, { recursive: true, force: true }));
   const workspace = await mkdtemp(path.join(os.tmpdir(), "unrelated cursor workspace "));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
   const destination = await installLocalPlugin({ sourceRoot, localPluginsRoot: root });
   const hooks = JSON.parse(await readFile(path.join(destination, "hooks", "hooks.json"), "utf8")).hooks;
   const expectedHookPath = path.join(destination, "dist", "cursor-hook.js");

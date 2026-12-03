@@ -826,7 +826,7 @@ test("local evidence is redacted and written atomically with private permissions
   const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-evidence-"));
   const event = buildLocalProtectionEvent({
     pluginName: "cursor-firewall-plugin",
-    pluginVersion: "0.4.0",
+    pluginVersion: "0.4.1",
     hook: "user_input",
     mode: "block",
     requestId: "raw-request-id",
@@ -880,7 +880,7 @@ test("local evidence is redacted and written atomically with private permissions
 test("local evidence keeps only closed confidence and severity labels and derives the prediction", () => {
   const build = (classification) => buildLocalProtectionEvent({
     pluginName: "cursor-firewall-plugin",
-    pluginVersion: "0.4.0",
+    pluginVersion: "0.4.1",
     hook: "pre_tool",
     mode: "block",
     classification,
@@ -914,7 +914,7 @@ test("local evidence keeps only closed confidence and severity labels and derive
 test("local evidence maps each harmful SDK outcome to its consequence category", () => {
   const build = (outcome) => buildLocalProtectionEvent({
     pluginName: "cursor-firewall-plugin",
-    pluginVersion: "0.4.0",
+    pluginVersion: "0.4.1",
     hook: "pre_tool",
     mode: "block",
     classification: { action: "block", source: "model", outcome },
@@ -940,7 +940,7 @@ test("local evidence maps each harmful SDK outcome to its consequence category",
 test("local evidence records the model and governance policy versions within the ingestion bounds", () => {
   const provenance = (classification) => buildLocalProtectionEvent({
     pluginName: "cursor-firewall-plugin",
-    pluginVersion: "0.4.0",
+    pluginVersion: "0.4.1",
     hook: "pre_tool",
     mode: "block",
     classification: { action: "block", source: "governance", ...classification },
@@ -1044,7 +1044,7 @@ test("package and Cursor manifests preserve release invariants", async () => {
   const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   const pluginJson = JSON.parse(await readFile(new URL("../.cursor-plugin/plugin.json", import.meta.url), "utf8"));
   const hooksJson = JSON.parse(await readFile(new URL("../hooks/hooks.json", import.meta.url), "utf8"));
-  assert.equal(packageJson.version, "0.4.0");
+  assert.equal(packageJson.version, "0.4.1");
   assert.equal(pluginJson.version, packageJson.version);
   assert.equal(packageJson.dependencies["@silmaril-security/sdk"], "1.0.0");
   assert.equal(packageJson.private, true);
