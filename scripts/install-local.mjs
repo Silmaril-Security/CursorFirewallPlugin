@@ -1,9 +1,11 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 const PLUGIN_DIRECTORY_NAME = "silmaril-firewall";
 const LOCK_DIRECTORY_NAME = `.${PLUGIN_DIRECTORY_NAME}-install-lock`;
@@ -15,36 +17,45 @@ const RECOVERY_RACES = new Set(["ENOENT", "ENOTEMPTY", "EEXIST"]);
 const LOCK_OWNER_PATTERN = /^owner-([1-9][0-9]*)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const LOCK_POLL_MS = 25;
 const LOCK_TIMEOUT_MS = 30_000;
+const IDENTITY_RECHECK_MS = 1_000;
+const IDENTITY_LOOKUP_TIMEOUT_MS = 5_000;
+const execFileAsync = promisify(execFile);
 const PORTABLE_HOOK_COMMAND = 'node "$CURSOR_PLUGIN_ROOT/dist/cursor-hook.js"';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 export async function installLocalPlugin({
   sourceRoot = repoRoot,
   localPluginsRoot = path.join(os.homedir(), ".cursor", "plugins", "local"),
+  processStartIdentity = lookupProcessStartIdentity,
+  platform = process.platform,
 } = {}) {
   const packageManifest = JSON.parse(await readFile(path.join(sourceRoot, "package.json"), "utf8"));
   const packageEntries = ["package.json", ...packageManifest.files];
   const target = path.resolve(localPluginsRoot, PLUGIN_DIRECTORY_NAME);
 
   await mkdir(localPluginsRoot, { recursive: true });
-  const release = await acquireInstallLock(localPluginsRoot);
+  const release = await acquireInstallLock(localPluginsRoot, processStartIdentity);
   try {
     await recoverInterruptedReplacements(localPluginsRoot, target);
-    await replacePlugin(sourceRoot, packageEntries, localPluginsRoot, target);
+    await replacePlugin(sourceRoot, packageEntries, localPluginsRoot, target, platform);
     return target;
   } finally {
     await release();
   }
 }
 
-async function acquireInstallLock(localPluginsRoot) {
+async function acquireInstallLock(localPluginsRoot, lookup) {
   const lock = path.join(localPluginsRoot, LOCK_DIRECTORY_NAME);
   const owner = `owner-${process.pid}-${randomUUID()}`;
   const claim = await mkdtemp(path.join(localPluginsRoot, `${CLAIM_PREFIX}${process.pid}-`));
   const deadline = performance.now() + LOCK_TIMEOUT_MS;
+  const verifiedOwners = new Map();
   let acquired = false;
   try {
-    await writeFile(path.join(claim, owner), `${process.pid}\n`, { flag: "wx" });
+    // The marker is complete before the claim directory is atomically published as the lock.
+    // Without an identity the marker stays PID-only, which recovery treats conservatively.
+    const identity = await safeIdentity(lookup, process.pid);
+    await writeFile(path.join(claim, owner), identity ? `${process.pid}\n${identity}\n` : `${process.pid}\n`, { flag: "wx" });
     while (true) {
       try {
         // The atomic rename can replace an empty lock directory, but never a live, non-empty one.
@@ -58,7 +69,7 @@ async function acquireInstallLock(localPluginsRoot) {
         if (!RECOVERY_RACES.has(code) && !windowsCollision) throw error;
       }
 
-      await recoverInstallLock(lock);
+      await recoverInstallLock(lock, lookup, verifiedOwners);
       const remaining = deadline - performance.now();
       if (remaining <= 0) throw new Error(`Timed out waiting for the local plugin install lock: ${lock}`);
       await delay(Math.min(LOCK_POLL_MS, remaining));
@@ -68,7 +79,7 @@ async function acquireInstallLock(localPluginsRoot) {
   }
 }
 
-async function recoverInstallLock(lock) {
+async function recoverInstallLock(lock, lookup, verifiedOwners) {
   let names;
   try {
     names = await readdir(lock);
@@ -81,7 +92,62 @@ async function recoverInstallLock(lock) {
   } else if (names.length === 1) {
     const [owner] = names;
     const match = LOCK_OWNER_PATTERN.exec(owner);
-    if (match && exitedPid(match[1])) await removeLockOwner(lock, owner);
+    if (match && await lockOwnerExited(lock, owner, match[1], lookup, verifiedOwners)) await removeLockOwner(lock, owner);
+  }
+}
+
+async function lockOwnerExited(lock, owner, pidText, lookup, verifiedOwners) {
+  if (exitedPid(pidText)) return true;
+  let content;
+  try {
+    content = await readFile(path.join(lock, owner), "utf8");
+  } catch {
+    return false;
+  }
+  const [markerPid, recorded] = content.split("\n");
+  // Legacy PID-only markers, and markers that disagree with their name, are never reclaimed on a live PID.
+  if (markerPid !== pidText || !recorded) return false;
+  const verifiedAt = verifiedOwners.get(owner);
+  if (verifiedAt !== undefined && performance.now() - verifiedAt < IDENTITY_RECHECK_MS) return false;
+  const current = await safeIdentity(lookup, Number(pidText));
+  verifiedOwners.set(owner, performance.now());
+  if (current === undefined) return false;
+  const scheme = recorded.slice(0, recorded.indexOf(":") + 1);
+  // Identities from different lookup methods are not comparable, so they never prove a different process.
+  return scheme !== "" && current.startsWith(scheme) && current !== recorded;
+}
+
+async function safeIdentity(lookup, pid) {
+  try {
+    const identity = await lookup(pid);
+    return typeof identity === "string" && /^[^:\r\n]+:[^\r\n]+$/.test(identity) ? identity : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Returns an opaque "scheme:value" start identity for a live process, or undefined when it cannot be read.
+export async function lookupProcessStartIdentity(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return undefined;
+  try {
+    if (process.platform === "win32") {
+      const { stdout } = await execFileAsync("powershell.exe", [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`,
+      ], { timeout: IDENTITY_LOOKUP_TIMEOUT_MS, windowsHide: true });
+      const ticks = stdout.trim();
+      return /^[0-9]+$/.test(ticks) ? `win32-start:${ticks}` : undefined;
+    }
+    const { stdout } = await execFileAsync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+      timeout: IDENTITY_LOOKUP_TIMEOUT_MS,
+    });
+    const started = stdout.trim().replace(/\s+/g, " ");
+    return started === "" ? undefined : `ps-lstart:${started}`;
+  } catch {
+    return undefined;
   }
 }
 
@@ -101,7 +167,7 @@ async function removeLockOwner(lock, owner) {
   }
 }
 
-async function replacePlugin(sourceRoot, packageEntries, localPluginsRoot, target) {
+async function replacePlugin(sourceRoot, packageEntries, localPluginsRoot, target, platform) {
   const backup = path.join(localPluginsRoot, `${BACKUP_PREFIX}${randomUUID()}`);
   const staging = await mkdtemp(path.join(localPluginsRoot, `${STAGING_PREFIX}${process.pid}-`));
   let movedExisting = false;
@@ -114,7 +180,7 @@ async function replacePlugin(sourceRoot, packageEntries, localPluginsRoot, targe
       await cp(source, destination, { recursive: true, errorOnExist: true, force: false });
     }
     await rejectSymbolicLinks(staging);
-    await rewriteLocalHookCommands(staging, target);
+    await rewriteLocalHookCommands(staging, target, platform);
 
     if (await exists(target)) {
       await rename(target, backup);
@@ -193,7 +259,7 @@ async function discard(localPluginsRoot, leftover) {
   await rm(claimed, { recursive: true, force: true });
 }
 
-async function rewriteLocalHookCommands(staging, target) {
+async function rewriteLocalHookCommands(staging, target, platform) {
   const manifestPath = path.join(staging, "hooks", "hooks.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   let rewritten = 0;
@@ -201,7 +267,7 @@ async function rewriteLocalHookCommands(staging, target) {
     if (!Array.isArray(entries)) continue;
     for (const entry of entries) {
       if (entry?.command !== PORTABLE_HOOK_COMMAND) continue;
-      entry.command = `node ${shellQuote(path.join(target, "dist", "cursor-hook.js"))}`;
+      entry.command = renderHookCommand(path.join(target, "dist", "cursor-hook.js"), platform);
       rewritten += 1;
     }
   }
@@ -209,6 +275,16 @@ async function rewriteLocalHookCommands(staging, target) {
     throw new Error("Packaged plugin contains no portable hook commands");
   }
   await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+}
+
+// Windows hooks run under PowerShell, which doubles quote characters inside single-quoted strings.
+// PowerShell also treats the typographic single quotes U+2018 to U+201B as quote characters.
+export function renderHookCommand(scriptPath, platform = process.platform) {
+  return `node ${platform === "win32" ? powerShellQuote(scriptPath) : shellQuote(scriptPath)}`;
+}
+
+function powerShellQuote(value) {
+  return `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&")}'`;
 }
 
 function shellQuote(value) {
