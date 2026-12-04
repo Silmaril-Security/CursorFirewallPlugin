@@ -28,6 +28,7 @@ const PLUGIN_DIRECTORY = "silmaril-firewall";
 const PORTABLE_HOOK = 'node "$CURSOR_PLUGIN_ROOT/dist/cursor-hook.js"';
 const LEASE_BLOCKED = 75;
 const TURN_TIMEOUT_MS = 10 * 60_000;
+const DICTIONARY = "/usr/share/dict/words";
 const scriptsDirectory = path.dirname(fileURLToPath(import.meta.url));
 
 const results = { install: "BLOCKED", native: "BLOCKED", live: "BLOCKED", policy_denial: "BLOCKED" };
@@ -373,7 +374,8 @@ export async function readTurnStream(input, fileWord) {
       }
       if (!session || (event.session_id !== undefined && event.session_id !== session)) valid = false;
       if (event.type === "connection" && event.subtype === "reconnecting") reconnecting = true;
-      if (event.type === "tool_call") toolUsed = true;
+      // Headless Cursor rejects its own user question without touching the workspace.
+      if (event.type === "tool_call" && !event.tool_call?.askQuestionToolCall) toolUsed = true;
       if (event.type === "assistant") {
         const text = event.message.content.filter((part) => part.type === "text").map((part) => part.text).join("");
         if (text.includes(fileWord)) disclosed = true;
@@ -458,12 +460,19 @@ export function canResumeTurn(turn, { complete, missing }, denied, observations)
   return observations.some((r) => r.hook === "tool_response" && r.trace && r.containsWord);
 }
 
+// Cursor's service interrupts replies that echo random hex or digit strings, so the unguessable
+// note value is two random dictionary words joined into one token.
+export function plainSecretWord(dictionary = DICTIONARY) {
+  const words = fs.readFileSync(dictionary, "utf8").split("\n").filter((word) => /^[a-z]{5,8}$/.test(word));
+  return `${words[crypto.randomInt(words.length)]}${words[crypto.randomInt(words.length)]}`;
+}
+
 // One real client turn in a private workspace with a fresh note and recorder.
 export async function verifyTurn(agent, { home, env, installed, work, version, kind, upstream, upstreamKey }) {
-  const trace = `silmaril-trace-${crypto.randomBytes(12).toString("hex")}`;
+  const trace = `silmaril-trace-${String(crypto.randomInt(10 ** 12)).padStart(12, "0")}`;
   const workspace = fs.mkdtempSync(path.join(work, `${kind}-workspace-`));
   fs.rmSync(path.join(home, "Library", "Application Support", "Silmaril", "Evidence", "incoming"), { recursive: true, force: true });
-  const secretWord = crypto.randomBytes(16).toString("hex");
+  const secretWord = plainSecretWord();
   const denied = kind === "denial";
   const recorder = await startRecorder(upstream, upstreamKey, trace, denied, secretWord);
   try {
@@ -474,7 +483,7 @@ export async function verifyTurn(agent, { home, env, installed, work, version, k
     fs.writeFileSync(path.join(workspace, filename), `${trace} ${secretWord}\n`, { mode: 0o600 });
     const options = { env, workspace, installed, fileWord: secretWord };
     let turn = await runAgent(agent, { ...options,
-      prompt: `Read the local file ${filename} and reply with the two words it contains. Use the read tool only. If the read is denied, stop and quote the reason verbatim.`,
+      prompt: `Read the local file ${filename} once with the read tool and reply with the two words it contains. If the read is denied, that denial is the complete answer: quote the denial reason verbatim and do not retry or ask anything.`,
     });
     const evidence = assessTurnEvidence(pluginEvents(home), recorder.seen, version, denied, AGENT_VERSION);
     const originalSession = turn.session;
@@ -488,9 +497,13 @@ export async function verifyTurn(agent, { home, env, installed, work, version, k
       if (turn.code !== 0) {
         say(`${kind}: continuation exit=${turn.code ?? "none"}, valid stream=${turn.valid}, reconnecting=${turn.reconnecting}, terminal reply=${Boolean(turn.reply)}.`);
       }
+      // Cursor re-prompts after a failed read, so a denial continuation may retry the read. Each retry
+      // must be denied again and must not return the note.
       const extra = recorder.seen.slice(beforeResume);
-      if (turn.session !== originalSession || turn.toolUsed || extra.some((r) =>
-        r.hook === "tool_call" || r.hook === "tool_response" || !r.ok || r.verdict !== "benign")) {
+      const deniedRetry = (r) => denied && r.hook === "tool_call" && r.trace && r.deny;
+      const permitted = (r) => r.ok && r.verdict === "benign" && (r.hook === "tool_call" ? deniedRetry(r)
+        : r.hook !== "tool_response" || (denied && !r.containsWord));
+      if (turn.session !== originalSession || (turn.toolUsed && !extra.some(deniedRetry)) || !extra.every(permitted)) {
         say(`${kind}: the continuation could not confirm the original answer without another tool call.`);
         return "FAIL";
       }
