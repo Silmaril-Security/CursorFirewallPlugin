@@ -17,11 +17,10 @@ const execFileAsync = promisify(execFile);
 
 function runPackagedCommand(command, input, options) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, {
-      ...options,
-      shell: true,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    const processOptions = { ...options, stdio: ["pipe", "pipe", "pipe"] };
+    const child = process.platform === "win32"
+      ? spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], processOptions)
+      : spawn(command, { ...processOptions, shell: true });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8");
@@ -249,7 +248,7 @@ test("installed stop hooks execute from an unrelated workspace with spaces in th
   const root = await mkdtemp(path.join(os.tmpdir(), "silmaril cursor plugin's "));
   t.after(() => rm(root, { recursive: true, force: true }));
   const workspace = await mkdtemp(path.join(os.tmpdir(), "unrelated cursor workspace "));
-  t.after(() => rm(workspace, { recursive: true, force: true }));
+  t.after(() => rm(workspace, { recursive: true, force: true, maxRetries: 3 }));
   const destination = await installLocalPlugin({ sourceRoot, localPluginsRoot: root });
   const hooks = JSON.parse(await readFile(path.join(destination, "hooks", "hooks.json"), "utf8")).hooks;
   const expectedHookPath = path.join(destination, "dist", "cursor-hook.js");
