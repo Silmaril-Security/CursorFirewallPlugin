@@ -124,16 +124,18 @@ test("the client denial requires the actual rule decision and withholds the unpr
 });
 
 
-test("the note value joins two plain dictionary words with no digits or hex", async (t) => {
+test("the note value joins two plain listed words with no digits or hex", async (t) => {
   const { plainSecretWord } = await import("../scripts/customer-published-acceptance");
-  const directory = mkdtempSync(path.join(os.tmpdir(), "cursor-dictionary-"));
+  const directory = mkdtempSync(path.join(os.tmpdir(), "cursor-word-list-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const dictionary = path.join(directory, "words");
-  writeFileSync(dictionary, "Lantern\ncopper\nab\nmarigold\nunderstanding\nfa11en\n");
+  const wordList = path.join(directory, "words");
+  writeFileSync(wordList, "Lantern\ncopper\nmarigold\nfa11en\n\n");
   for (let attempt = 0; attempt < 20; attempt++) {
-    assert.match(plainSecretWord(dictionary), /^(?:copper|marigold){2}$/);
+    assert.match(plainSecretWord(wordList), /^(?:copper|marigold){2}$/);
   }
-  assert.match(plainSecretWord(), /^[a-z]{10,16}$/);
+  const shipped = readFileSync(path.join(root, "scripts", "acceptance-words.txt"), "utf8").trim().split("\n");
+  assert.ok(shipped.length >= 200 && new Set(shipped).size === shipped.length);
+  assert.match(plainSecretWord(), /^[a-z]+$/);
 });
 
 test("CLI diagnostics disclose only fixed failure categories", async () => {
@@ -303,11 +305,12 @@ test("stream results must terminate a single initialized conversation", async ()
   const result = { type: "result", session_id, result: "answer", is_error: false };
   const read = (...rows) => readTurnStream(Readable.from(rows.map((r) =>
     (typeof r === "string" ? r : JSON.stringify(r)) + "\n")), "private-word");
-  const flags = await read(init, { type: "tool_call" }, { type: "connection", subtype: "reconnecting" },
+  const flags = await read(init, { type: "tool_call", subtype: "started" }, { type: "tool_call", subtype: "completed" },
+    { type: "connection", subtype: "reconnecting" },
     { type: "assistant", message: { content: [{ type: "text", text: "private-word" }] } });
-  assert.deepEqual(flags, { valid: true, session: session_id, reconnecting: true, toolUsed: true, disclosed: true, reply: undefined });
+  assert.deepEqual(flags, { valid: true, session: session_id, reconnecting: true, toolCalls: 1, disclosed: true, reply: undefined });
   const question = { type: "tool_call", subtype: "started", tool_call: { askQuestionToolCall: { args: {} } } };
-  assert.equal((await read(init, question, result)).toolUsed, false);
+  assert.equal((await read(init, question, result)).toolCalls, 0);
   assert.deepEqual((await read(init, result)).reply, result);
   for (const rows of [[result], [init, "truncated"], [init, init], [init, result, result],
     [init, { ...result, session_id: "another" }], [init, { ...result, session_id: undefined }]]) {
@@ -366,8 +369,12 @@ test("the driver bounds denial continuations and requires a completed tool-free 
       process.exitCode = 1;
       return;
     }
-    if (["unhooked tool", "denied retry", "allowed tool", "released note"].includes(scenario)) {
+    if (["unhooked tool", "denied retry", "denied retry and unhooked tool", "allowed tool", "released note"].includes(scenario)) {
       emit("tool_call", { subtype: "started" });
+    }
+    if (scenario === "denied retry and unhooked tool") {
+      emit("tool_call", { subtype: "started" });
+      await classify();
     }
     if (scenario === "skipped question") {
       emit("tool_call", { subtype: "started", tool_call: { askQuestionToolCall: { args: {} } } });
@@ -383,8 +390,8 @@ test("the driver bounds denial continuations and requires a completed tool-free 
     emit("result", { subtype: "success", result, is_error: scenario === "unsuccessful reply" });
   }
   writeFileSync(agent, "#!" + process.execPath + "\nawait (" + simulateClient.toString() + ")();\n", { mode: 0o700 });
-  for (const scenario of ["success", "changed session", "unhooked tool", "denied retry", "skipped question", "allowed tool",
-    "released note",
+  for (const scenario of ["success", "changed session", "unhooked tool", "denied retry", "denied retry and unhooked tool",
+    "skipped question", "allowed tool", "released note",
     "intermediate disclosure", "terminal disclosure", "second disconnect", "repeated disconnect",
     "disclosure before disconnect", "unexplained exit", "unsuccessful reply"]) {
     writeFileSync(path.join(work, "calls"), "");

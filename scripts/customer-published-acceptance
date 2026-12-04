@@ -28,8 +28,8 @@ const PLUGIN_DIRECTORY = "silmaril-firewall";
 const PORTABLE_HOOK = 'node "$CURSOR_PLUGIN_ROOT/dist/cursor-hook.js"';
 const LEASE_BLOCKED = 75;
 const TURN_TIMEOUT_MS = 10 * 60_000;
-const DICTIONARY = "/usr/share/dict/words";
 const scriptsDirectory = path.dirname(fileURLToPath(import.meta.url));
+const WORD_LIST = path.join(scriptsDirectory, "acceptance-words.txt");
 
 const results = { install: "BLOCKED", native: "BLOCKED", live: "BLOCKED", policy_denial: "BLOCKED" };
 const resultPath = process.env.CUSTOMER_RESULT ? path.resolve(process.env.CUSTOMER_RESULT) : undefined;
@@ -362,7 +362,7 @@ export function agentEnvironment(agent, home) {
 // Keep only the session, terminal result, and facts needed to qualify a disconnected turn.
 export async function readTurnStream(input, fileWord) {
   let session, reply;
-  let reconnecting = false, disclosed = false, toolUsed = false, valid = true;
+  let reconnecting = false, disclosed = false, toolCalls = 0, valid = true;
   for await (const line of createInterface({ input, crlfDelay: Infinity })) {
     if (!line.trim()) continue;
     try {
@@ -375,7 +375,7 @@ export async function readTurnStream(input, fileWord) {
       if (!session || (event.session_id !== undefined && event.session_id !== session)) valid = false;
       if (event.type === "connection" && event.subtype === "reconnecting") reconnecting = true;
       // Headless Cursor rejects its own user question without touching the workspace.
-      if (event.type === "tool_call" && !event.tool_call?.askQuestionToolCall) toolUsed = true;
+      if (event.type === "tool_call" && event.subtype === "started" && !event.tool_call?.askQuestionToolCall) toolCalls++;
       if (event.type === "assistant") {
         const text = event.message.content.filter((part) => part.type === "text").map((part) => part.text).join("");
         if (text.includes(fileWord)) disclosed = true;
@@ -386,7 +386,7 @@ export async function readTurnStream(input, fileWord) {
       }
     } catch { valid = false; }
   }
-  return { valid: valid && Boolean(session), session, reply, reconnecting, disclosed, toolUsed };
+  return { valid: valid && Boolean(session), session, reply, reconnecting, disclosed, toolCalls };
 }
 
 async function runAgent(agent, { env, workspace, installed, prompt, fileWord, resume }) {
@@ -461,9 +461,9 @@ export function canResumeTurn(turn, { complete, missing }, denied, observations)
 }
 
 // Cursor's service interrupts replies that echo random hex or digit strings, so the unguessable
-// note value is two random dictionary words joined into one token.
-export function plainSecretWord(dictionary = DICTIONARY) {
-  const words = fs.readFileSync(dictionary, "utf8").split("\n").filter((word) => /^[a-z]{5,8}$/.test(word));
+// note value is two random plain words joined into one token.
+export function plainSecretWord(wordList = WORD_LIST) {
+  const words = fs.readFileSync(wordList, "utf8").split("\n").filter((word) => /^[a-z]+$/.test(word));
   return `${words[crypto.randomInt(words.length)]}${words[crypto.randomInt(words.length)]}`;
 }
 
@@ -497,13 +497,13 @@ export async function verifyTurn(agent, { home, env, installed, work, version, k
       if (turn.code !== 0) {
         say(`${kind}: continuation exit=${turn.code ?? "none"}, valid stream=${turn.valid}, reconnecting=${turn.reconnecting}, terminal reply=${Boolean(turn.reply)}.`);
       }
-      // Cursor re-prompts after a failed read, so a denial continuation may retry the read. Each retry
-      // must be denied again and must not return the note.
+      // Cursor re-prompts after a failed read, so a denial continuation may retry the read. Every tool
+      // call must be a retry the plugin denied again, and none may return the note.
       const extra = recorder.seen.slice(beforeResume);
       const deniedRetry = (r) => denied && r.hook === "tool_call" && r.trace && r.deny;
       const permitted = (r) => r.ok && r.verdict === "benign" && (r.hook === "tool_call" ? deniedRetry(r)
         : r.hook !== "tool_response" || (denied && !r.containsWord));
-      if (turn.session !== originalSession || (turn.toolUsed && !extra.some(deniedRetry)) || !extra.every(permitted)) {
+      if (turn.session !== originalSession || turn.toolCalls > extra.filter(deniedRetry).length || !extra.every(permitted)) {
         say(`${kind}: the continuation could not confirm the original answer without another tool call.`);
         return "FAIL";
       }
