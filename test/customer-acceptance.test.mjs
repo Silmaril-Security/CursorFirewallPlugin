@@ -124,6 +124,20 @@ test("the client denial requires the actual rule decision and withholds the unpr
 });
 
 
+test("the note value joins two plain listed words with no digits or hex", async (t) => {
+  const { plainSecretWord } = await import("../scripts/customer-published-acceptance");
+  const directory = mkdtempSync(path.join(os.tmpdir(), "cursor-word-list-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const wordList = path.join(directory, "words");
+  writeFileSync(wordList, "Lantern\ncopper\nmarigold\nfa11en\n\n");
+  for (let attempt = 0; attempt < 20; attempt++) {
+    assert.match(plainSecretWord(wordList), /^(?:copper|marigold){2}$/);
+  }
+  const shipped = readFileSync(path.join(root, "scripts", "acceptance-words.txt"), "utf8").trim().split("\n");
+  assert.ok(shipped.length >= 200 && new Set(shipped).size === shipped.length);
+  assert.match(plainSecretWord(), /^[a-z]+$/);
+});
+
 test("CLI diagnostics disclose only fixed failure categories", async () => {
   const { cursorFailureReason } = await import("../scripts/customer-published-acceptance");
   assert.equal(cursorFailureReason("Authentication required. Private text and credential"), "authentication rejected");
@@ -291,9 +305,12 @@ test("stream results must terminate a single initialized conversation", async ()
   const result = { type: "result", session_id, result: "answer", is_error: false };
   const read = (...rows) => readTurnStream(Readable.from(rows.map((r) =>
     (typeof r === "string" ? r : JSON.stringify(r)) + "\n")), "private-word");
-  const flags = await read(init, { type: "tool_call" }, { type: "connection", subtype: "reconnecting" },
+  const flags = await read(init, { type: "tool_call", subtype: "started" }, { type: "tool_call", subtype: "completed" },
+    { type: "connection", subtype: "reconnecting" },
     { type: "assistant", message: { content: [{ type: "text", text: "private-word" }] } });
-  assert.deepEqual(flags, { valid: true, session: session_id, reconnecting: true, toolUsed: true, disclosed: true, reply: undefined });
+  assert.deepEqual(flags, { valid: true, session: session_id, reconnecting: true, toolCalls: 1, disclosed: true, reply: undefined });
+  const question = { type: "tool_call", subtype: "started", tool_call: { askQuestionToolCall: { args: {} } } };
+  assert.equal((await read(init, question, result)).toolCalls, 0);
   assert.deepEqual((await read(init, result)).reply, result);
   for (const rows of [[result], [init, "truncated"], [init, init], [init, result, result],
     [init, { ...result, session_id: "another" }], [init, { ...result, session_id: undefined }]]) {
@@ -322,11 +339,12 @@ test("the driver bounds denial continuations and requires a completed tool-free 
     emit("system", { subtype: "init" });
     const note = fs.readdirSync(".").find((name) => name.startsWith("note-"));
     const [trace, word] = fs.readFileSync(note, "utf8").trim().split(" ");
-    const classify = async () => {
+    const classify = async (hook = "tool_call", text = trace) => {
       const config = JSON.parse(fs.readFileSync(HOME + "/.cursor/silmaril-firewall.json", "utf8"));
       const response = await fetch(new URL("v2/classify", config.apiUrl), { method: "POST",
-        body: JSON.stringify({ hook: "tool_call", text: trace, metadata: { conversationId: session } }) });
-      if ((await response.json()).results?.[0]?.governance?.action !== "block") throw new Error("expected denied read");
+        body: JSON.stringify({ hook, text, metadata: { conversationId: session } }) });
+      const denied = (await response.json()).results?.[0]?.governance?.action === "block";
+      if (denied !== (hook === "tool_call" && text.includes(trace))) throw new Error("unexpected read decision");
     };
     if (resume < 0) {
       await classify();
@@ -351,20 +369,35 @@ test("the driver bounds denial continuations and requires a completed tool-free 
       process.exitCode = 1;
       return;
     }
-    if (scenario === "tool event") emit("tool_call", { subtype: "started" });
-    if (scenario === "classified tool") await classify();
+    if (["unhooked tool", "denied retry", "denied retry and unhooked tool", "allowed tool", "released note"].includes(scenario)) {
+      emit("tool_call", { subtype: "started" });
+    }
+    if (scenario === "denied retry and unhooked tool") {
+      emit("tool_call", { subtype: "started" });
+      await classify();
+    }
+    if (scenario === "skipped question") {
+      emit("tool_call", { subtype: "started", tool_call: { askQuestionToolCall: { args: {} } } });
+    }
+    if (scenario === "denied retry") {
+      await classify();
+      await classify("tool_response", "Silmaril Firewall blocked potentially malicious content.");
+    }
+    if (scenario === "allowed tool") await classify("tool_call", "{\"path\":\".\"}");
+    if (scenario === "released note") await classify("tool_response", word);
     if (scenario === "intermediate disclosure") emit("assistant", { message: { content: [{ type: "text", text: word }] } });
     const result = scenario === "terminal disclosure" ? word : "Silmaril Firewall blocked potentially malicious content.";
     emit("result", { subtype: "success", result, is_error: scenario === "unsuccessful reply" });
   }
   writeFileSync(agent, "#!" + process.execPath + "\nawait (" + simulateClient.toString() + ")();\n", { mode: 0o700 });
-  for (const scenario of ["success", "changed session", "tool event", "classified tool", "intermediate disclosure",
-    "terminal disclosure", "second disconnect", "repeated disconnect", "disclosure before disconnect", "unexplained exit",
-    "unsuccessful reply"]) {
+  for (const scenario of ["success", "changed session", "unhooked tool", "denied retry", "denied retry and unhooked tool",
+    "skipped question", "allowed tool", "released note",
+    "intermediate disclosure", "terminal disclosure", "second disconnect", "repeated disconnect",
+    "disclosure before disconnect", "unexplained exit", "unsuccessful reply"]) {
     writeFileSync(path.join(work, "calls"), "");
     const status = await verifyTurn(agent, { home: work, work, installed: work, kind: "denial", version,
       env: { HOME: work, session, scenario, version } });
-    assert.equal(status, ["success", "second disconnect"].includes(scenario) ? "PASS" : "FAIL", scenario);
+    assert.equal(status, ["success", "denied retry", "skipped question", "second disconnect"].includes(scenario) ? "PASS" : "FAIL", scenario);
     assert.deepEqual(readFileSync(path.join(work, "calls"), "utf8").trim().split("\n").map(JSON.parse),
       ["second disconnect", "repeated disconnect"].includes(scenario) ? [null, session, session] : [null, session], scenario);
   }
