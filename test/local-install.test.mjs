@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { installLocalPlugin } from "../scripts/install-local.mjs";
+import { installLocalPlugin, lookupProcessStartIdentity, renderHookCommand } from "../scripts/install-local.mjs";
 import { withMockClassifier } from "./mock-classifier.mjs";
 
 const sourceRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -83,11 +83,11 @@ test("local installer replaces an out-of-tree symlink without touching its sourc
   assert.equal(await readFile(sentinel, "utf8"), "preserved");
 });
 
-async function writeLockOwner(root, pid) {
+async function writeLockOwner(root, pid, identity) {
   const lock = path.join(root, ".silmaril-firewall-install-lock");
   await mkdir(lock);
   const marker = path.join(lock, `owner-${pid}-${randomUUID()}`);
-  await writeFile(marker, `${pid}\n`);
+  await writeFile(marker, identity === undefined ? `${pid}\n` : `${pid}\n${identity}\n`);
   return marker;
 }
 
@@ -246,15 +246,16 @@ test("a replacement interrupted after publishing discards the leftover previous 
 });
 
 test("installed stop hooks execute from an unrelated workspace with spaces in the plugin path", async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "silmaril cursor plugins "));
+  const root = await mkdtemp(path.join(os.tmpdir(), "silmaril cursor plugin's "));
   t.after(() => rm(root, { recursive: true, force: true }));
   const workspace = await mkdtemp(path.join(os.tmpdir(), "unrelated cursor workspace "));
   t.after(() => rm(workspace, { recursive: true, force: true }));
   const destination = await installLocalPlugin({ sourceRoot, localPluginsRoot: root });
   const hooks = JSON.parse(await readFile(path.join(destination, "hooks", "hooks.json"), "utf8")).hooks;
   const expectedHookPath = path.join(destination, "dist", "cursor-hook.js");
+  const expectedCommand = renderHookCommand(expectedHookPath, process.platform);
   for (const entries of Object.values(hooks)) {
-    assert.ok(entries.every(({ command }) => command.includes(expectedHookPath)));
+    assert.ok(entries.every(({ command }) => command === expectedCommand));
     assert.ok(entries.every(({ command }) => !command.includes("CURSOR_PLUGIN_ROOT")));
   }
 
@@ -291,4 +292,142 @@ test("installed stop hooks execute from an unrelated workspace with spaces in th
     assert.equal(requests.length, 1);
     assert.equal(requests[0].payload.text, "installed summary");
   });
+});
+
+const claimPrefix = ".silmaril-firewall-install-claim-";
+
+async function installBehindLock(t, root, marker, processStartIdentity) {
+  const install = installLocalPlugin({ sourceRoot, localPluginsRoot: root, processStartIdentity });
+  const settled = install.then(() => "installed", () => "failed");
+  t.after(async () => {
+    await unlink(marker).catch(() => {});
+    await settled;
+  });
+  return { install, settled };
+}
+
+test("an install lock records the owner's process start identity before it is published", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-lock-identity-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const marker = await writeLockOwner(root, process.pid, "fake:holder");
+  const lookups = [];
+  const { install } = await installBehindLock(t, root, marker, async (pid) => {
+    lookups.push(pid);
+    // The first lookup records the installer itself. Later lookups verify the holder, which is still live.
+    return lookups.length === 1 ? "fake:this-installer" : "fake:holder";
+  });
+  let claim;
+  const deadline = performance.now() + 5_000;
+  while (!claim) {
+    claim = (await readdir(root)).find((name) => name.startsWith(claimPrefix));
+    assert.ok(performance.now() < deadline, "the installer should reach the held lock");
+    await delay(10);
+  }
+  const [owner] = await readdir(path.join(root, claim));
+  assert.match(owner, new RegExp(`^owner-${process.pid}-`));
+  assert.equal(await readFile(path.join(root, claim, owner), "utf8"), `${process.pid}\nfake:this-installer\n`);
+  await unlink(marker);
+  await install;
+  assert.ok(lookups.includes(process.pid));
+  assert.deepEqual(await readdir(root), ["silmaril-firewall"]);
+});
+
+test("a live owner with a matching start identity keeps its lock", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-live-identity-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const marker = await writeLockOwner(root, process.pid, "fake:same");
+  const { install, settled } = await installBehindLock(t, root, marker, async () => "fake:same");
+  assert.equal(await Promise.race([settled, delay(600, "waiting")]), "waiting");
+  assert.equal(await readFile(marker, "utf8"), `${process.pid}\nfake:same\n`);
+  await unlink(marker);
+  await install;
+});
+
+test("an owner whose start identity cannot be checked is never reclaimed", async (t) => {
+  for (const lookup of [async () => undefined, async () => { throw new Error("lookup unavailable"); }, async () => "other-scheme:value"]) {
+    const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-uncertain-identity-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const marker = await writeLockOwner(root, process.pid, "fake:recorded");
+    const { install, settled } = await installBehindLock(t, root, marker, lookup);
+    assert.equal(await Promise.race([settled, delay(400, "waiting")]), "waiting");
+    assert.equal((await lstat(marker)).isFile(), true);
+    await unlink(marker);
+    await install;
+  }
+});
+
+test("a live PID with a different process start identity is a reused PID and its lock is reclaimed", async (t) => {
+  const { root, backup, destination } = await interruptedInstall(t, { published: false });
+  const marker = await writeLockOwner(root, process.pid, "fake:exited-installer");
+  await installLocalPlugin({
+    sourceRoot,
+    localPluginsRoot: root,
+    processStartIdentity: async (pid) => pid === process.pid ? "fake:unrelated-process" : undefined,
+  });
+  await assert.rejects(lstat(marker), { code: "ENOENT" });
+  await assert.rejects(lstat(backup), { code: "ENOENT" });
+  assert.equal((await stat(path.join(destination, "dist", "cursor-hook.js"))).isFile(), true);
+  assert.deepEqual(await readdir(root), ["silmaril-firewall"]);
+});
+
+test("an exited owner's lock with a recorded identity is reclaimed without a lookup", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-exited-identity-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeLockOwner(root, exitedChildPid(), "fake:exited");
+  const lookedUp = [];
+  await installLocalPlugin({
+    sourceRoot,
+    localPluginsRoot: root,
+    processStartIdentity: async (pid) => { lookedUp.push(pid); return undefined; },
+  });
+  assert.deepEqual(lookedUp, [process.pid]);
+  assert.deepEqual(await readdir(root), ["silmaril-firewall"]);
+});
+
+test("a legacy PID-only marker on a live PID is never reclaimed by identity", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-legacy-lock-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const marker = await writeLockOwner(root, process.pid);
+  const { install, settled } = await installBehindLock(t, root, marker, async () => "fake:anything");
+  assert.equal(await Promise.race([settled, delay(400, "waiting")]), "waiting");
+  assert.equal((await lstat(marker)).isFile(), true);
+  await unlink(marker);
+  await install;
+});
+
+test("the default start identity lookup is stable for a live process and absent for an exited one", async () => {
+  const first = await lookupProcessStartIdentity(process.pid);
+  if (first !== undefined) {
+    assert.match(first, /^[^:\r\n]+:[^\r\n]+$/);
+    assert.equal(await lookupProcessStartIdentity(process.pid), first);
+  }
+  assert.equal(await lookupProcessStartIdentity(Number(exitedChildPid())), undefined);
+  assert.equal(await lookupProcessStartIdentity(0), undefined);
+});
+
+test("hook commands quote the script path for the host shell", () => {
+  const windowsPath = "C:\\Users\\Pat O'Brien\\.cursor\\plugins\\local\\silmaril-firewall\\dist\\cursor-hook.js";
+  assert.equal(
+    renderHookCommand(windowsPath, "win32"),
+    "node 'C:\\Users\\Pat O''Brien\\.cursor\\plugins\\local\\silmaril-firewall\\dist\\cursor-hook.js'",
+  );
+  assert.equal(renderHookCommand("C:\\Users\\Pat Smith\\hook.js", "win32"), "node 'C:\\Users\\Pat Smith\\hook.js'");
+  assert.equal(renderHookCommand("C:\\Users\\Pat \u2019s\\hook.js", "win32"), "node 'C:\\Users\\Pat \u2019\u2019s\\hook.js'");
+  for (const platform of ["linux", "darwin"]) {
+    assert.equal(renderHookCommand("/Users/Pat O'Brien/hook.js", platform), `node '/Users/Pat O'"'"'Brien/hook.js'`);
+    assert.equal(renderHookCommand("/Users/Pat Smith/hook.js", platform), "node '/Users/Pat Smith/hook.js'");
+  }
+});
+
+test("a rendered Windows install preview writes a PowerShell command for a path with a space and apostrophe", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "silmaril cursor preview's "));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const destination = await installLocalPlugin({ sourceRoot, localPluginsRoot: root, platform: "win32" });
+  const hooks = JSON.parse(await readFile(path.join(destination, "hooks", "hooks.json"), "utf8")).hooks;
+  const script = path.join(destination, "dist", "cursor-hook.js");
+  const expected = `node '${script.replaceAll("'", "''")}'`;
+  assert.ok(script.includes("'"));
+  for (const entries of Object.values(hooks)) {
+    assert.ok(entries.every(({ command }) => command === expected));
+  }
 });

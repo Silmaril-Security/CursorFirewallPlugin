@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2
+
+- Record each installer's process start identity beside its PID in the local install lock, so a lock left by an exited installer is reclaimed even when the OS reuses its PID. Locks are never reclaimed while the identity cannot be checked, and PID-only locks from earlier installers keep their previous behavior.
+- Quote the installed hook script path for PowerShell on Windows, so profile paths with spaces or apostrophes reach Node as one argument. Other platforms keep POSIX quoting.
+
 ## 0.4.1
 
 - Serialize local plugin replacement across concurrent installer processes and recover interrupted replacements.
