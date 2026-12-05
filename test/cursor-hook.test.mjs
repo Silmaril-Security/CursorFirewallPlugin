@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { chmod, mkdtemp, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import {
   buildCursorTargets,
@@ -28,6 +31,9 @@ import {
 } from "../scripts/open-playground.mjs";
 import { CLASSIFY_RESPONSES, classifyDecision } from "../scripts/classify-responses.mjs";
 import { withMockClassifier } from "./mock-classifier.mjs";
+
+const execFileAsync = promisify(execFile);
+const openPlaygroundScript = fileURLToPath(new URL("../scripts/open-playground.mjs", import.meta.url));
 
 setMacDeviceNameLookupForTests({ platform: "linux" });
 
@@ -987,19 +993,65 @@ test("demo launcher normalizes URLs and never returns the key", async () => {
   openedChild.unref = () => undefined;
   const opened = openBrowser("https://example.com", () => openedChild);
   openedChild.emit("spawn");
+  assert.equal(await Promise.race([opened, new Promise((resolve) => setTimeout(resolve, 10, "waiting"))]), "waiting");
+  openedChild.emit("close", 0);
   assert.equal(await opened, true);
 
   const failedChild = new EventEmitter();
   failedChild.unref = () => undefined;
   const failed = openBrowser("https://example.com", () => failedChild);
+  failedChild.emit("spawn");
   failedChild.emit("error", new Error("missing opener"));
   assert.equal(await failed, false);
   assert.equal(await openBrowser("https://example.com", () => { throw new Error("spawn failed"); }), false);
+
+  const unsuccessfulChild = new EventEmitter();
+  unsuccessfulChild.unref = () => undefined;
+  const unsuccessful = openBrowser("https://example.com", () => unsuccessfulChild);
+  unsuccessfulChild.emit("spawn");
+  unsuccessfulChild.emit("close", 7);
+  assert.equal(await unsuccessful, false);
+
+  const hangingChild = new EventEmitter();
+  hangingChild.unref = () => undefined;
+  const hanging = openBrowser("https://example.com", () => hangingChild, 20);
+  assert.equal(await hanging, false);
+
+  const foregroundChild = new EventEmitter();
+  foregroundChild.unref = () => undefined;
+  const foreground = openBrowser("https://example.com", () => foregroundChild, 20);
+  foregroundChild.emit("spawn");
+  assert.equal(await foreground, process.platform !== "darwin" && process.platform !== "win32");
 
   const originalArgs = process.argv;
   process.argv = ["node", "script", "--route", "--open"];
   assert.equal(optionValue("--route"), undefined);
   process.argv = originalArgs;
+});
+
+test("demo launcher prints its URL and exits unsuccessfully when a fake opener fails", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-fake-opener-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bin = root;
+  const launcher = path.join(bin, process.platform === "darwin" ? "open" : "xdg-open");
+  const launchLog = path.join(root, "launch.log");
+  await writeFile(launcher, "#!/bin/sh\nprintf '%s\\n' \"$1\" > \"$FAKE_LAUNCH_LOG\"\nexit 9\n");
+  await chmod(launcher, 0o755);
+
+  await assert.rejects(
+    execFileAsync(process.execPath, [openPlaygroundScript, "--open"], {
+      env: { ...process.env, FAKE_LAUNCH_LOG: launchLog, PATH: bin },
+    }),
+    (error) => {
+      assert.equal(error.code, 1);
+      assert.equal(error.stdout, "https://app.silmaril.dev/demo/setup-complete\n");
+      assert.equal(error.stderr, "Could not open the demo URL in a browser.\n");
+      return true;
+    },
+  );
+  assert.equal(await readFile(launchLog, "utf8"), "https://app.silmaril.dev/demo/setup-complete\n");
 });
 
 function readmeInstallCommands(markdown) {
