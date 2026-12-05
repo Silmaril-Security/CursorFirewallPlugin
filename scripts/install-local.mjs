@@ -28,37 +28,42 @@ export async function installLocalPlugin({
   localPluginsRoot = path.join(os.homedir(), ".cursor", "plugins", "local"),
   processStartIdentity = lookupProcessStartIdentity,
   platform = process.platform,
+  lockTimeoutMs = LOCK_TIMEOUT_MS,
+  removeBackup = (backup) => rm(backup, { recursive: true, force: true }),
+  reportWarning = (message) => console.warn(message),
 } = {}) {
   const packageManifest = JSON.parse(await readFile(path.join(sourceRoot, "package.json"), "utf8"));
   const packageEntries = ["package.json", ...packageManifest.files];
   const target = path.resolve(localPluginsRoot, PLUGIN_DIRECTORY_NAME);
 
   await mkdir(localPluginsRoot, { recursive: true });
-  const release = await acquireInstallLock(localPluginsRoot, processStartIdentity);
+  const release = await acquireInstallLock(localPluginsRoot, processStartIdentity, lockTimeoutMs);
   try {
     await recoverInterruptedReplacements(localPluginsRoot, target);
-    await replacePlugin(sourceRoot, packageEntries, localPluginsRoot, target, platform);
+    await replacePlugin(sourceRoot, packageEntries, localPluginsRoot, target, platform, removeBackup, reportWarning);
     return target;
   } finally {
     await release();
   }
 }
 
-async function acquireInstallLock(localPluginsRoot, lookup) {
+async function acquireInstallLock(localPluginsRoot, lookup, lockTimeoutMs) {
   const lock = path.join(localPluginsRoot, LOCK_DIRECTORY_NAME);
   const owner = `owner-${process.pid}-${randomUUID()}`;
+  const deadline = performance.now() + lockTimeoutMs;
   const claim = await mkdtemp(path.join(localPluginsRoot, `${CLAIM_PREFIX}${process.pid}-`));
-  const deadline = performance.now() + LOCK_TIMEOUT_MS;
   const verifiedOwners = new Map();
   let acquired = false;
   try {
     // The marker is complete before the claim directory is atomically published as the lock.
     // Without an identity the marker stays PID-only, which recovery treats conservatively.
-    const identity = await safeIdentity(lookup, process.pid);
+    const identity = await safeIdentity(lookup, process.pid, deadline);
     await writeFile(path.join(claim, owner), identity ? `${process.pid}\n${identity}\n` : `${process.pid}\n`, { flag: "wx" });
     while (true) {
+      requireLockBudget(deadline, lock);
       try {
         // The atomic rename can replace an empty lock directory, but never a live, non-empty one.
+        // Await it without a timeout: abandoning an in-flight rename could leave an unowned live lock.
         await rename(claim, lock);
         acquired = true;
         return () => removeLockOwner(lock, owner);
@@ -69,9 +74,9 @@ async function acquireInstallLock(localPluginsRoot, lookup) {
         if (!RECOVERY_RACES.has(code) && !windowsCollision) throw error;
       }
 
-      await recoverInstallLock(lock, lookup, verifiedOwners);
-      const remaining = deadline - performance.now();
-      if (remaining <= 0) throw new Error(`Timed out waiting for the local plugin install lock: ${lock}`);
+      requireLockBudget(deadline, lock);
+      await recoverInstallLock(lock, lookup, verifiedOwners, deadline);
+      const remaining = requireLockBudget(deadline, lock);
       await delay(Math.min(LOCK_POLL_MS, remaining));
     }
   } finally {
@@ -79,7 +84,7 @@ async function acquireInstallLock(localPluginsRoot, lookup) {
   }
 }
 
-async function recoverInstallLock(lock, lookup, verifiedOwners) {
+async function recoverInstallLock(lock, lookup, verifiedOwners, deadline) {
   let names;
   try {
     names = await readdir(lock);
@@ -87,16 +92,19 @@ async function recoverInstallLock(lock, lookup, verifiedOwners) {
     if (error?.code === "ENOENT") return;
     throw error;
   }
+  requireLockBudget(deadline, lock);
   if (names.length === 0) {
     await removeLockOwner(lock);
   } else if (names.length === 1) {
     const [owner] = names;
     const match = LOCK_OWNER_PATTERN.exec(owner);
-    if (match && await lockOwnerExited(lock, owner, match[1], lookup, verifiedOwners)) await removeLockOwner(lock, owner);
+    if (match && await lockOwnerExited(lock, owner, match[1], lookup, verifiedOwners, deadline)) {
+      await removeLockOwner(lock, owner);
+    }
   }
 }
 
-async function lockOwnerExited(lock, owner, pidText, lookup, verifiedOwners) {
+async function lockOwnerExited(lock, owner, pidText, lookup, verifiedOwners, deadline) {
   if (exitedPid(pidText)) return true;
   let content;
   try {
@@ -109,7 +117,8 @@ async function lockOwnerExited(lock, owner, pidText, lookup, verifiedOwners) {
   if (markerPid !== pidText || !recorded) return false;
   const verifiedAt = verifiedOwners.get(owner);
   if (verifiedAt !== undefined && performance.now() - verifiedAt < IDENTITY_RECHECK_MS) return false;
-  const current = await safeIdentity(lookup, Number(pidText));
+  requireLockBudget(deadline, lock);
+  const current = await safeIdentity(lookup, Number(pidText), deadline);
   verifiedOwners.set(owner, performance.now());
   if (current === undefined) return false;
   const scheme = recorded.slice(0, recorded.indexOf(":") + 1);
@@ -117,17 +126,43 @@ async function lockOwnerExited(lock, owner, pidText, lookup, verifiedOwners) {
   return scheme !== "" && current.startsWith(scheme) && current !== recorded;
 }
 
-async function safeIdentity(lookup, pid) {
+async function safeIdentity(lookup, pid, deadline = performance.now() + IDENTITY_LOOKUP_TIMEOUT_MS) {
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) return undefined;
+  const timeoutMs = Math.min(IDENTITY_LOOKUP_TIMEOUT_MS, Math.max(1, Math.ceil(remaining)));
+  const controller = new AbortController();
+  let timeout;
   try {
-    const identity = await lookup(pid);
+    const lookupResult = Promise.resolve().then(() => lookup(pid, {
+      signal: controller.signal,
+      timeoutMs,
+    }));
+    const identity = await Promise.race([
+      lookupResult,
+      new Promise((resolve) => {
+        timeout = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
     return typeof identity === "string" && /^[^:\r\n]+:[^\r\n]+$/.test(identity) ? identity : undefined;
   } catch {
     return undefined;
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
   }
 }
 
+function requireLockBudget(deadline, lock) {
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) throw new Error(`Timed out waiting for the local plugin install lock: ${lock}`);
+  return remaining;
+}
+
 // Returns an opaque "scheme:value" start identity for a live process, or undefined when it cannot be read.
-export async function lookupProcessStartIdentity(pid) {
+export async function lookupProcessStartIdentity(pid, {
+  signal,
+  timeoutMs = IDENTITY_LOOKUP_TIMEOUT_MS,
+} = {}) {
   if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return undefined;
   try {
     if (process.platform === "win32") {
@@ -136,13 +171,14 @@ export async function lookupProcessStartIdentity(pid) {
         "-NonInteractive",
         "-Command",
         `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`,
-      ], { timeout: IDENTITY_LOOKUP_TIMEOUT_MS, windowsHide: true });
+      ], { signal, timeout: timeoutMs, windowsHide: true });
       const ticks = stdout.trim();
       return /^[0-9]+$/.test(ticks) ? `win32-start:${ticks}` : undefined;
     }
     const { stdout } = await execFileAsync("ps", ["-o", "lstart=", "-p", String(pid)], {
       env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
-      timeout: IDENTITY_LOOKUP_TIMEOUT_MS,
+      signal,
+      timeout: timeoutMs,
     });
     const started = stdout.trim().replace(/\s+/g, " ");
     return started === "" ? undefined : `ps-lstart:${started}`;
@@ -167,7 +203,7 @@ async function removeLockOwner(lock, owner) {
   }
 }
 
-async function replacePlugin(sourceRoot, packageEntries, localPluginsRoot, target, platform) {
+async function replacePlugin(sourceRoot, packageEntries, localPluginsRoot, target, platform, removeBackup, reportWarning) {
   const backup = path.join(localPluginsRoot, `${BACKUP_PREFIX}${randomUUID()}`);
   const staging = await mkdtemp(path.join(localPluginsRoot, `${STAGING_PREFIX}${process.pid}-`));
   let movedExisting = false;
@@ -187,7 +223,6 @@ async function replacePlugin(sourceRoot, packageEntries, localPluginsRoot, targe
       movedExisting = true;
     }
     await rename(staging, target);
-    if (movedExisting) await rm(backup, { recursive: true, force: true });
   } catch (error) {
     try {
       if (movedExisting && !(await exists(target)) && await exists(backup)) {
@@ -197,6 +232,19 @@ async function replacePlugin(sourceRoot, packageEntries, localPluginsRoot, targe
       await rm(staging, { recursive: true, force: true });
     }
     throw error;
+  }
+
+  if (movedExisting) {
+    try {
+      await removeBackup(backup);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      try {
+        await reportWarning(`Installed Silmaril Firewall at ${target}, but cleanup of previous installation ${backup} failed: ${detail}`);
+      } catch {
+        // Publishing is already committed; a warning sink must not turn it into a failed install.
+      }
+    }
   }
 }
 

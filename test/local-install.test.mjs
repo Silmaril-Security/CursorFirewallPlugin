@@ -244,6 +244,64 @@ test("a replacement interrupted after publishing discards the leftover previous 
   await assert.rejects(lstat(backup), { code: "ENOENT" });
 });
 
+test("a published replacement succeeds with a distinct cleanup warning and the next install removes its backup", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-cleanup-warning-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const destination = await installLocalPlugin({ sourceRoot, localPluginsRoot: root });
+  await writeFile(path.join(destination, "previous.txt"), "previous", "utf8");
+  const warnings = [];
+  let retainedBackup;
+
+  assert.equal(await installLocalPlugin({
+    sourceRoot,
+    localPluginsRoot: root,
+    removeBackup: async (backup) => {
+      retainedBackup = backup;
+      throw new Error("simulated cleanup failure");
+    },
+    reportWarning: (warning) => warnings.push(warning),
+  }), destination);
+
+  assert.equal((await stat(path.join(destination, "dist", "cursor-hook.js"))).isFile(), true);
+  await assert.rejects(stat(path.join(destination, "previous.txt")), { code: "ENOENT" });
+  assert.equal(await readFile(path.join(retainedBackup, "previous.txt"), "utf8"), "previous");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /cleanup of previous installation .* failed: simulated cleanup failure/u);
+
+  await installLocalPlugin({ sourceRoot, localPluginsRoot: root });
+  await assert.rejects(lstat(retainedBackup), { code: "ENOENT" });
+  assert.deepEqual(await readdir(root), ["silmaril-firewall"]);
+});
+
+test("the install lock remains held while the committed replacement backup is cleaned up", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-cleanup-lock-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await installLocalPlugin({ sourceRoot, localPluginsRoot: root });
+  let releaseCleanup;
+  const cleanupReleased = new Promise((resolve) => { releaseCleanup = resolve; });
+  let cleanupStarted;
+  const startedCleanup = new Promise((resolve) => { cleanupStarted = resolve; });
+  const first = installLocalPlugin({
+    sourceRoot,
+    localPluginsRoot: root,
+    removeBackup: async (backup) => {
+      cleanupStarted();
+      await cleanupReleased;
+      await rm(backup, { recursive: true, force: true });
+    },
+  });
+  await startedCleanup;
+
+  const second = installLocalPlugin({ sourceRoot, localPluginsRoot: root });
+  try {
+    assert.equal(await Promise.race([second.then(() => "installed"), delay(50, "waiting")]), "waiting");
+  } finally {
+    releaseCleanup();
+  }
+  await Promise.all([first, second]);
+  assert.deepEqual(await readdir(root), ["silmaril-firewall"]);
+});
+
 test("installed stop hooks execute from an unrelated workspace with spaces in the plugin path", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "silmaril cursor plugin's "));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -329,6 +387,59 @@ test("an install lock records the owner's process start identity before it is pu
   await install;
   assert.ok(lookups.includes(process.pid));
   assert.deepEqual(await readdir(root), ["silmaril-firewall"]);
+});
+
+test("the shared lock deadline bounds an injected installer identity lookup before acquisition", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-lock-deadline-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const marker = await writeLockOwner(root, process.pid, "fake:holder");
+  const started = performance.now();
+  let lookupOptions;
+
+  await assert.rejects(
+    installLocalPlugin({
+      sourceRoot,
+      localPluginsRoot: root,
+      lockTimeoutMs: 50,
+      processStartIdentity: async (_pid, options) => {
+        lookupOptions = options;
+        return new Promise(() => {});
+      },
+    }),
+    /Timed out waiting for the local plugin install lock/u,
+  );
+
+  assert.ok(performance.now() - started < 1_000, "the injected lookup must not outlive the lock budget");
+  assert.ok(lookupOptions.timeoutMs > 0 && lookupOptions.timeoutMs <= 50);
+  assert.equal(lookupOptions.signal.aborted, true);
+  assert.equal((await lstat(marker)).isFile(), true);
+  assert.deepEqual(await readdir(root), [".silmaril-firewall-install-lock"]);
+});
+
+test("the shared lock deadline bounds an injected owner recovery lookup", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-recovery-deadline-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const marker = await writeLockOwner(root, process.pid, "fake:holder");
+  let lookups = 0;
+  const started = performance.now();
+
+  await assert.rejects(
+    installLocalPlugin({
+      sourceRoot,
+      localPluginsRoot: root,
+      lockTimeoutMs: 75,
+      processStartIdentity: async () => {
+        lookups += 1;
+        return lookups === 1 ? "fake:installer" : new Promise(() => {});
+      },
+    }),
+    /Timed out waiting for the local plugin install lock/u,
+  );
+
+  assert.ok(performance.now() - started < 1_000, "owner recovery must share the lock budget");
+  assert.equal(lookups, 2);
+  assert.equal((await lstat(marker)).isFile(), true);
+  assert.deepEqual(await readdir(root), [".silmaril-firewall-install-lock"]);
 });
 
 test("a live owner with a matching start identity keeps its lock", async (t) => {
