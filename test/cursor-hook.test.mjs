@@ -1042,7 +1042,12 @@ test("demo launcher prints its URL and exits unsuccessfully when a fake opener f
 
   await assert.rejects(
     execFileAsync(process.execPath, [openPlaygroundScript, "--open"], {
-      env: { ...process.env, FAKE_LAUNCH_LOG: launchLog, PATH: bin },
+      env: {
+        ...process.env,
+        SILMARIL_DEMO_BASE_URL: "https://app.silmaril.dev",
+        FAKE_LAUNCH_LOG: launchLog,
+        PATH: bin,
+      },
     }),
     (error) => {
       assert.equal(error.code, 1);
