@@ -392,6 +392,7 @@ test("an install lock records the owner's process start identity before it is pu
 test("the shared lock deadline bounds an injected installer identity lookup before acquisition", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-lock-deadline-"));
   t.after(() => rm(root, { recursive: true, force: true }));
+  const marker = await writeLockOwner(root, process.pid, "fake:holder");
   const started = performance.now();
   let lookupOptions;
 
@@ -411,7 +412,8 @@ test("the shared lock deadline bounds an injected installer identity lookup befo
   assert.ok(performance.now() - started < 1_000, "the injected lookup must not outlive the lock budget");
   assert.ok(lookupOptions.timeoutMs > 0 && lookupOptions.timeoutMs <= 50);
   assert.equal(lookupOptions.signal.aborted, true);
-  assert.deepEqual(await readdir(root), []);
+  assert.equal((await lstat(marker)).isFile(), true);
+  assert.deepEqual(await readdir(root), [".silmaril-firewall-install-lock"]);
 });
 
 test("the shared lock deadline bounds an injected owner recovery lookup", async (t) => {
