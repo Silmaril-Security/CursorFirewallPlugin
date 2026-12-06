@@ -39,7 +39,7 @@ export async function installLocalPlugin({
   await mkdir(localPluginsRoot, { recursive: true });
   const release = await acquireInstallLock(localPluginsRoot, processStartIdentity, lockTimeoutMs);
   try {
-    await recoverInterruptedReplacements(localPluginsRoot, target);
+    await recoverInterruptedReplacements(localPluginsRoot, target, reportWarning);
     await replacePlugin(sourceRoot, packageEntries, localPluginsRoot, target, platform, removeBackup, reportWarning);
     return target;
   } finally {
@@ -235,48 +235,72 @@ async function replacePlugin(sourceRoot, packageEntries, localPluginsRoot, targe
   }
 
   if (movedExisting) {
+    await cleanupWithWarning(
+      () => removeBackup(backup),
+      reportWarning,
+      `Installed Silmaril Firewall at ${target}, but cleanup of previous installation ${backup} failed`,
+    );
+  }
+}
+
+async function cleanupWithWarning(cleanup, reportWarning, message) {
+  try {
+    await cleanup();
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
     try {
-      await removeBackup(backup);
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      try {
-        await reportWarning(`Installed Silmaril Firewall at ${target}, but cleanup of previous installation ${backup} failed: ${detail}`);
-      } catch {
-        // Publishing is already committed; a warning sink must not turn it into a failed install.
-      }
+      await reportWarning(`${message}: ${detail}`);
+    } catch {
+      // A warning sink must not turn obsolete cleanup into a failed install.
     }
   }
 }
 
-async function recoverInterruptedReplacements(localPluginsRoot, target) {
+async function recoverInterruptedReplacements(localPluginsRoot, target, reportWarning) {
   const names = await readdir(localPluginsRoot);
-  const backups = (await Promise.all(names
-    .filter((name) => name.startsWith(BACKUP_PREFIX))
-    .map(async (name) => {
-      const backup = path.join(localPluginsRoot, name);
-      const metadata = await presentMetadata(backup);
-      return metadata && { backup, changed: metadata.ctimeMs };
-    })))
-    .filter(Boolean)
-    .sort((left, right) => right.changed - left.changed)
-    .map(({ backup }) => backup);
+  let hasActiveInstallation = await exists(target);
   let restored;
-  for (const backup of backups) {
-    if (await exists(target)) break;
-    try {
-      await rename(backup, target);
-      restored = backup;
-    } catch (error) {
-      if (!RECOVERY_RACES.has(error?.code)) throw error;
+
+  if (!hasActiveInstallation) {
+    const backups = (await Promise.all(names
+      .filter((name) => name.startsWith(BACKUP_PREFIX))
+      .map(async (name) => {
+        const backup = path.join(localPluginsRoot, name);
+        const metadata = await presentMetadata(backup);
+        return metadata && { backup, changed: metadata.ctimeMs };
+      })))
+      .filter(Boolean)
+      .sort((left, right) => right.changed - left.changed);
+    for (const { backup } of backups) {
+      hasActiveInstallation = await exists(target);
+      if (hasActiveInstallation) break;
+      try {
+        await rename(backup, target);
+        restored = backup;
+        hasActiveInstallation = true;
+        break;
+      } catch (error) {
+        if (!RECOVERY_RACES.has(error?.code)) throw error;
+      }
     }
   }
-  const leftovers = [
-    ...backups.filter((backup) => backup !== restored),
-    ...names.filter((name) => orphanedDirectory(name, STAGING_PREFIX) || orphanedDirectory(name, CLAIM_PREFIX))
-      .map((name) => path.join(localPluginsRoot, name)),
-    ...names.filter((name) => name.startsWith(DISCARD_PREFIX)).map((name) => path.join(localPluginsRoot, name)),
-  ];
-  for (const leftover of leftovers) await discard(localPluginsRoot, leftover);
+
+  for (const name of names) {
+    const obsolete = name.startsWith(BACKUP_PREFIX) || name.startsWith(DISCARD_PREFIX);
+    if (!obsolete && !orphanedDirectory(name, STAGING_PREFIX) && !orphanedDirectory(name, CLAIM_PREFIX)) continue;
+    const leftover = path.join(localPluginsRoot, name);
+    if (leftover === restored) continue;
+
+    if (hasActiveInstallation && obsolete) {
+      await cleanupWithWarning(
+        () => discard(localPluginsRoot, leftover),
+        reportWarning,
+        `Cleanup of obsolete installation ${leftover} failed`,
+      );
+    } else {
+      await discard(localPluginsRoot, leftover);
+    }
+  }
 }
 
 function orphanedDirectory(name, prefix) {
