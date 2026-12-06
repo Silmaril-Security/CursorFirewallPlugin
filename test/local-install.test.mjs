@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -163,6 +165,22 @@ async function failInstall(t, root) {
   await assert.rejects(installLocalPlugin({ sourceRoot: unbuildable, localPluginsRoot: root }), { code: "ENOENT" });
 }
 
+async function withFilesystemFailure(t, operation, matches, run) {
+  const original = fs[operation];
+  const error = Object.assign(new Error(`simulated ${operation} failure`), { code: "EACCES" });
+  const mocked = t.mock.method(fs, operation, async (...args) => {
+    if (matches(...args)) throw error;
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await run(error);
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
 test("a replacement interrupted between its renames restores the previous plugin on the next run", async (t) => {
   const { root, backup, destination } = await interruptedInstall(t, { published: false });
   const pid = exitedChildPid();
@@ -178,6 +196,21 @@ test("a replacement interrupted between its renames restores the previous plugin
   assert.equal((await stat(path.join(destination, "dist", "cursor-hook.js"))).isFile(), true);
   await assert.rejects(stat(path.join(destination, "previous.txt")), { code: "ENOENT" });
   await assert.rejects(lstat(backup), { code: "ENOENT" });
+});
+
+test("a required backup restore failure aborts before replacement and preserves the backup", async (t) => {
+  const { root, backup, destination } = await interruptedInstall(t, { published: false });
+  const warnings = [];
+  await withFilesystemFailure(t, "rename", (from, to) => from === backup && to === destination, async (error) => {
+    await assert.rejects(
+      installLocalPlugin({ sourceRoot, localPluginsRoot: root, reportWarning: (warning) => warnings.push(warning) }),
+      (actual) => actual === error,
+    );
+  });
+  assert.deepEqual(warnings, []);
+  await assert.rejects(lstat(destination), { code: "ENOENT" });
+  assert.equal(await readFile(path.join(backup, "previous.txt"), "utf8"), "previous");
+  assert.deepEqual(await readdir(root), [path.basename(backup)]);
 });
 
 test("overlapping interrupted replacements restore one previous plugin and discard the rest", async (t) => {
@@ -244,12 +277,13 @@ test("a replacement interrupted after publishing discards the leftover previous 
   await assert.rejects(lstat(backup), { code: "ENOENT" });
 });
 
-test("a published replacement succeeds with a distinct cleanup warning and the next install removes its backup", async (t) => {
+test("persistent obsolete backup removal failure warns without blocking later updates", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-cleanup-warning-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const destination = await installLocalPlugin({ sourceRoot, localPluginsRoot: root });
   await writeFile(path.join(destination, "previous.txt"), "previous", "utf8");
   const warnings = [];
+  const reportWarning = (warning) => warnings.push(warning);
   let retainedBackup;
 
   assert.equal(await installLocalPlugin({
@@ -259,7 +293,7 @@ test("a published replacement succeeds with a distinct cleanup warning and the n
       retainedBackup = backup;
       throw new Error("simulated cleanup failure");
     },
-    reportWarning: (warning) => warnings.push(warning),
+    reportWarning,
   }), destination);
 
   assert.equal((await stat(path.join(destination, "dist", "cursor-hook.js"))).isFile(), true);
@@ -268,8 +302,26 @@ test("a published replacement succeeds with a distinct cleanup warning and the n
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /cleanup of previous installation .* failed: simulated cleanup failure/u);
 
+  const discardedPrefix = ".silmaril-firewall-discarded-";
+  await withFilesystemFailure(t, "rm", (entry) => path.dirname(entry) === root
+    && path.basename(entry).startsWith(discardedPrefix), async () => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const marker = path.join(destination, "active-version.txt");
+      await writeFile(marker, "active");
+      assert.equal(await installLocalPlugin({ sourceRoot, localPluginsRoot: root, reportWarning }), destination);
+      await assert.rejects(lstat(marker), { code: "ENOENT" });
+      assert.equal((await stat(path.join(destination, "dist", "cursor-hook.js"))).isFile(), true);
+      const names = await readdir(root);
+      const discarded = names.find((name) => name.startsWith(discardedPrefix));
+      assert.ok(discarded);
+      assert.deepEqual(names.sort(), [discarded, "silmaril-firewall"]);
+      assert.equal(await readFile(path.join(root, discarded, "previous.txt"), "utf8"), "previous");
+      assert.equal(warnings.length, attempt + 2);
+      assert.match(warnings.at(-1), /cleanup of obsolete installation .* failed: simulated rm failure/iu);
+    }
+  });
+
   await installLocalPlugin({ sourceRoot, localPluginsRoot: root });
-  await assert.rejects(lstat(retainedBackup), { code: "ENOENT" });
   assert.deepEqual(await readdir(root), ["silmaril-firewall"]);
 });
 
