@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.3
+
+- Apply the install lock's 30-second wait budget to process identity lookups as well as lock acquisition.
+- Keep an install successful after the replacement is active when obsolete backup cleanup fails, report the cleanup warning, and allow later updates to proceed while stale backup cleanup remains unavailable.
+- Report a failed demo browser launch with an unsuccessful exit status instead of claiming that the URL opened.
+
 ## 0.4.2
 
 - Record each installer's process start identity beside its PID in the local install lock, so a lock left by an exited installer is reclaimed even when the OS reuses its PID. Locks are never reclaimed while the identity cannot be checked, and PID-only locks from earlier installers keep their previous behavior.

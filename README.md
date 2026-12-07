@@ -6,16 +6,17 @@ The plugin classifies host-visible prompts, tool calls, tool results, file reads
 
 ## Install
 
-Package version 0.4.2 installs from its immutable tag `v0.4.2`. Check the
-repository's [GitHub Releases page](https://github.com/Silmaril-Security/CursorFirewallPlugin/releases)
-for artifact availability. The tag contains the built `dist/cursor-hook.js`, so
+Copy the tag from the [latest published release](https://github.com/Silmaril-Security/CursorFirewallPlugin/releases/latest).
+The release tag contains the built `dist/cursor-hook.js`, so
 the installer writes a lean copy into Cursor's local plugin directory without
 installing dependencies or rebuilding. Node.js 22 or newer is required. Cursor must allow local plugin imports. On Enterprise, local imports default to off and an administrator manages the setting. See [Cursor's local plugin instructions](https://cursor.com/docs/plugins#test-plugins-locally).
 
 Use the bundled installer below. It copies the prebuilt hook without installing dependencies or rebuilding. The guide inside the v0.3.6 archive runs `npm ci` and `npm run install:local`, which rebuild the shipped hook, and omits the local import setting, so follow this guide for any release.
 
+Replace `RELEASE_TAG` in the command with the tag you copied.
+
 ```sh
-git clone --branch v0.4.2 --depth 1 https://github.com/Silmaril-Security/CursorFirewallPlugin.git
+git clone --branch RELEASE_TAG --depth 1 https://github.com/Silmaril-Security/CursorFirewallPlugin.git
 cd CursorFirewallPlugin
 node scripts/install-local.mjs
 ```

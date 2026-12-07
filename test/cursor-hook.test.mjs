@@ -1082,10 +1082,12 @@ function readmeInstallCommands(markdown) {
   return commands;
 }
 
-test("README installation commands pin the manifest version", async () => {
-  const { version } = JSON.parse(await readFile(new URL("../.cursor-plugin/plugin.json", import.meta.url), "utf8"));
+test("README installation selects an immutable tag from published releases", async () => {
   const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
-  assert.deepEqual(new Set(readmeInstallCommands(readme)), new Set([`git clone --branch v${version} --depth 1 https://github.com/Silmaril-Security/CursorFirewallPlugin.git`]));
+  assert.match(readme, /CursorFirewallPlugin\/releases\/latest\)/);
+  assert.deepEqual(new Set(readmeInstallCommands(readme)), new Set([
+    "git clone --branch RELEASE_TAG --depth 1 https://github.com/Silmaril-Security/CursorFirewallPlugin.git",
+  ]));
 });
 
 test("README install command extraction keeps whole commands and skips rollback blocks", () => {
@@ -1101,7 +1103,7 @@ test("package and Cursor manifests preserve release invariants", async () => {
   const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   const pluginJson = JSON.parse(await readFile(new URL("../.cursor-plugin/plugin.json", import.meta.url), "utf8"));
   const hooksJson = JSON.parse(await readFile(new URL("../hooks/hooks.json", import.meta.url), "utf8"));
-  assert.equal(packageJson.version, "0.4.2");
+  assert.equal(packageJson.version, "0.4.3");
   assert.equal(pluginJson.version, packageJson.version);
   assert.equal(packageJson.dependencies["@silmaril-security/sdk"], "1.0.0");
   assert.equal(packageJson.private, true);
