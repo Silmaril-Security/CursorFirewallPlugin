@@ -1,25 +1,3 @@
-// src/classification-deadline.ts
-function withClassificationDeadline(timeoutMs, classify) {
-  const signal = AbortSignal.timeout(Math.min(timeoutMs, 8e3));
-  return new Promise((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener("abort", onAbort, { once: true });
-    Promise.resolve().then(() => classify(signal)).then(
-      (result) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(result);
-      },
-      (error) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      }
-    );
-  });
-}
-
-// node_modules/@silmaril-security/sdk/dist/index.js
-import { AsyncLocalStorage } from "async_hooks";
-import { randomUUID } from "crypto";
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __esm = (fn, res, err) => function __init() {
@@ -34,18 +12,24 @@ var __export = (target, all) => {
   for (var name in all)
     __defProp(target, name, { get: all[name], enumerable: true });
 };
+
+// node_modules/@silmaril-security/sdk/dist/chunk-7TKT3DRJ.js
+import { AsyncLocalStorage } from "async_hooks";
 function isReviewCompatibilityError(error) {
+  return hasBrand(error, REVIEW_COMPATIBILITY_ERROR_BRAND);
+}
+function hasBrand(error, brand) {
   if (typeof error !== "object" && typeof error !== "function" || error === null) {
     return false;
   }
   try {
-    return Object.getOwnPropertyDescriptor(
-      error,
-      REVIEW_COMPATIBILITY_ERROR_BRAND
-    )?.value === true;
+    return Object.getOwnPropertyDescriptor(error, brand)?.value === true;
   } catch {
     return false;
   }
+}
+function isOutcomesCompatibilityError(error) {
+  return hasBrand(error, OUTCOMES_COMPATIBILITY_ERROR_BRAND);
 }
 function parseErrorBody(body) {
   try {
@@ -63,15 +47,418 @@ function parseErrorBody(body) {
     return { details: void 0, error: void 0, apiMessage: void 0 };
   }
 }
-var MAX_PROMPT_DISPLAY_LEN;
-var FirewallBlockedException;
-var PromptBlockedException;
-var REVIEW_COMPATIBILITY_ERROR_BRAND;
-var ReviewCompatibilityError;
-var SilmarilApiError;
-var init_exceptions = __esm({
-  "src/exceptions.ts"() {
-    "use strict";
+function resolveHooks(hooks) {
+  if (hooks === void 0) {
+    return DEFAULT_HOOKS;
+  }
+  const resolved = /* @__PURE__ */ new Set();
+  for (const h of hooks) {
+    if (!FIREWALL_HOOK_VALUES.has(h)) {
+      throw new Error(`Invalid FirewallHook value: ${String(h)}`);
+    }
+    resolved.add(h);
+  }
+  return resolved;
+}
+function validateMode(value) {
+  if (value === void 0 || value === "shadow" || value === "warn" || value === "block") {
+    return value;
+  }
+  throw new Error("Firewall: mode must be shadow, warn, or block");
+}
+function retryBudget(maxRetries) {
+  return Math.min(maxRetries, retryLimit.getStore() ?? maxRetries);
+}
+function conversationId(metadata) {
+  const value = metadata?.conversationId;
+  return typeof value === "string" && value.length > 0 ? value : void 0;
+}
+function validateLimit(name, value) {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`Firewall: ${name} must be a positive integer, got ${value}`);
+  }
+  return value;
+}
+function reportBackground(message, error) {
+  console.warn(`silmaril.firewall: ${message}`, ...error === void 0 ? [] : [error]);
+}
+function settled(gate, signal) {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal?.reason);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    void gate.then(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    });
+  });
+}
+async function alongside(decide, run, parallel, discard = () => void 0, abort = () => void 0) {
+  let produced;
+  let running;
+  let rejected = false;
+  const start = () => running ??= Promise.resolve().then(run).then(
+    (value) => {
+      produced = { value };
+      return value;
+    },
+    (error) => {
+      rejected = true;
+      throw error;
+    }
+  );
+  let decided = !parallel;
+  const failed = parallel ? new Promise((_resolve, reject) => start().catch((error) => {
+    if (!decided) reject(error);
+  })) : new Promise(() => void 0);
+  failed.catch(() => void 0);
+  const drop = (reason) => {
+    if (running === void 0) return;
+    if (!rejected) abort(reason);
+    running.then(discard, () => void 0);
+  };
+  try {
+    const result = await Promise.race([failed, decide(start, () => {
+      decided = true;
+    })]);
+    if (produced === void 0 || !Object.is(produced.value, result)) {
+      drop(new DOMException("An outcome handler replaced the result", "AbortError"));
+    }
+    return result;
+  } catch (error) {
+    drop(error);
+    throw error;
+  }
+}
+function decision(run) {
+  return enclosing.run([...enclosing.getStore() ?? [], {}], run);
+}
+async function digest(text) {
+  const bytes = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+async function verdictKey(message, threadId, mode, outcomes) {
+  if (!threadId || !message.id) return void 0;
+  try {
+    const outcomesHash2 = await outcomes;
+    return JSON.stringify([
+      threadId,
+      message.id,
+      await digest(JSON.stringify([message.content, message.additional_kwargs])),
+      mode,
+      ...outcomesHash2 === void 0 ? [] : [outcomesHash2]
+    ]);
+  } catch {
+    return void 0;
+  }
+}
+function snapshotOutcomes(outcomes) {
+  if (outcomes === void 0 || outcomes === null) return void 0;
+  return Object.freeze(Object.fromEntries(Object.entries(outcomes).map(([slug, rule]) => [
+    slug,
+    typeof rule !== "object" || rule === null || Array.isArray(rule) ? rule : Object.freeze({
+      ...rule,
+      ...Array.isArray(rule.hooks) ? { hooks: Object.freeze([...rule.hooks]) } : {}
+    })
+  ])));
+}
+function withOutcomeSnapshot(options) {
+  return options.outcomes === void 0 ? options : { ...options, outcomes: snapshotOutcomes(options.outcomes) };
+}
+function mergeOutcomes(...layers) {
+  const rules = /* @__PURE__ */ new Map();
+  for (const layer of layers) {
+    for (const [slug, declared] of Object.entries(layer ?? {})) {
+      if (typeof declared !== "string" && (typeof declared !== "object" || declared === null || Array.isArray(declared))) {
+        throw new Error(`Firewall: outcome ${JSON.stringify(slug)} must be a prompt string or a rule object`);
+      }
+      const rule = validRule(slug, typeof declared === "string" ? { prompt: declared } : declared);
+      if (rule.prompt === void 0 && rules.get(slug)?.prompt !== void 0) {
+        throw new Error(`Firewall: custom outcome ${slug} needs a prompt; an earlier layer declares it with one`);
+      }
+      rules.set(slug, rule);
+    }
+  }
+  return rules;
+}
+function validRule(slug, { prompt, hooks, handler }) {
+  if (!SLUG.test(slug)) {
+    throw new Error(`Firewall: ${JSON.stringify(slug)} is not a usable outcome slug`);
+  }
+  if (prompt === void 0) {
+    if (handler === void 0) {
+      throw new Error(`Firewall: outcome ${slug} needs a prompt or a handler`);
+    }
+  } else if (typeof prompt !== "string" || prompt.trim() === "") {
+    throw new Error(`Firewall: custom outcome ${slug} needs a non-blank prompt`);
+  } else if (LONE_SURROGATE.test(prompt)) {
+    throw new Error(`Firewall: custom outcome ${slug} prompt is not valid Unicode text`);
+  }
+  if (hooks !== void 0 && (!Array.isArray(hooks) || hooks.length === 0 || !hooks.every((hook) => HOOKS.has(hook)))) {
+    throw new Error(`Firewall: outcome ${slug} hooks must be a non-empty list of hook labels`);
+  }
+  if (handler !== void 0 && typeof handler !== "function") {
+    throw new Error(`Firewall: outcome ${slug} handler must be a function`);
+  }
+  return {
+    ...prompt === void 0 ? {} : { prompt },
+    ...hooks === void 0 ? {} : { hooks: new Set(hooks) },
+    ...handler === void 0 ? {} : { handler }
+  };
+}
+function rulesFor(rules, hook) {
+  const limited = hook === void 0 ? [...rules].find(([, rule]) => rule.hooks !== void 0 && rule.prompt !== void 0) : void 0;
+  if (limited !== void 0) {
+    throw new Error(`Firewall: custom outcome ${JSON.stringify(limited[0])} is limited to hooks; pass a hook`);
+  }
+  return new Map(
+    [...rules].filter(([, rule]) => rule.hooks === void 0 || hook !== void 0 && rule.hooks.has(hook))
+  );
+}
+function wireOutcomes(rules) {
+  const prompts = [...rules].flatMap(([slug, rule]) => rule.prompt === void 0 ? [] : [[slug, rule.prompt]]);
+  return prompts.length === 0 ? void 0 : Object.fromEntries(prompts);
+}
+function handlerId(handler) {
+  let id = handlerIds.get(handler);
+  if (id === void 0) {
+    id = handlerCount++;
+    handlerIds.set(handler, id);
+  }
+  return id;
+}
+async function outcomesHash(rules) {
+  return rules.size === 0 ? void 0 : digest(JSON.stringify(
+    [...rules].map(([slug, rule]) => [slug, rule.prompt ?? null, rule.handler === void 0 ? null : handlerId(rule.handler)])
+  ));
+}
+function triggeredOutcomes(result) {
+  return [...result.outcomes ?? [], ...result.outcome ? [result.outcome] : []];
+}
+function dispatchOrder(rules, result) {
+  const triggered = new Set(triggeredOutcomes(result));
+  const declared = [...rules].filter(([slug]) => triggered.has(slug));
+  return [
+    ...[...triggered].filter((slug) => !rules.has(slug)),
+    ...declared.filter(([, rule]) => rule.prompt === void 0).map(([slug]) => slug),
+    ...declared.filter(([, rule]) => rule.prompt !== void 0).map(([slug]) => slug)
+  ];
+}
+function replying(respond) {
+  return (content) => {
+    if (content === void 0) {
+      throw new FirewallMiddlewareError("ctx.respond() needs a reply; return nothing to keep the block");
+    }
+    return respond(content);
+  };
+}
+async function runHandlers(rules, event, proceed) {
+  const { result } = event;
+  if (result.action === "allow" || (result.mode ?? "block") !== "block") {
+    return proceed();
+  }
+  const triggered = dispatchOrder(rules, result);
+  if (result.governance?.action === "block" || triggered.length === 0) {
+    return event.block();
+  }
+  const run = async (index) => {
+    const outcome = triggered[index];
+    if (outcome === void 0) {
+      return proceed();
+    }
+    let continued;
+    let settled2 = false;
+    const next = (...overrides) => {
+      if (overrides.length > 0) {
+        throw new FirewallMiddlewareError("next() takes no overrides in this SDK version");
+      }
+      if (continued !== void 0) {
+        throw new FirewallMiddlewareError(`the ${outcome} handler called next() more than once`);
+      }
+      if (settled2) {
+        throw new FirewallMiddlewareError(`the ${outcome} handler called next() after it returned`);
+      }
+      continued = run(index + 1);
+      return continued;
+    };
+    const handler = rules.get(outcome)?.handler ?? ((ctx) => ctx.block());
+    let returned;
+    try {
+      returned = await handler({ ...event, outcome, respond: replying(event.respond) }, next);
+    } catch (error) {
+      continued?.catch(() => void 0);
+      throw error;
+    } finally {
+      settled2 = true;
+    }
+    if (returned !== void 0) {
+      continued?.catch(() => void 0);
+      return returned;
+    }
+    return continued ?? event.block();
+  };
+  return run(0);
+}
+function createEnforcer(firewall, options, plan) {
+  const identity = (check) => ({
+    ...check.toolName === void 0 ? {} : { toolName: check.toolName },
+    ...check.toolCallId === void 0 ? {} : { toolCallId: check.toolCallId }
+  });
+  const notify = (result, check) => {
+    const mode = plan.mode ?? result.mode ?? "block";
+    options.onClassify?.({
+      hook: check.hook,
+      ...identity(check),
+      text: check.text,
+      result,
+      blocked: result.action !== "allow",
+      mode,
+      shadowMode: mode === "shadow"
+    });
+  };
+  const one = async (check, proceed, respond, signal, decided) => {
+    if (!check.text.trim()) {
+      return proceed();
+    }
+    const request = {
+      hook: check.hook,
+      ...check.toolName === void 0 ? {} : { toolName: check.toolName },
+      ...plan.mode === void 0 ? {} : { mode: plan.mode },
+      ...options.outcomes === void 0 ? {} : { outcomes: options.outcomes }
+    };
+    if (plan.background) {
+      void firewall.observe(check.text, request).then((result2) => {
+        if (result2 !== void 0) notify(result2, check);
+      }).catch((error) => reportBackground("onClassify callback threw", error));
+      return proceed();
+    }
+    const classify = () => firewall.classify(
+      check.text,
+      { ...request, ...signal === void 0 ? {} : { signal } }
+    );
+    const result = await (plan.parallel ? firewall.pending.submit(classify, void 0, signal) : classify());
+    decided?.();
+    if (plan.cancellable) signal?.throwIfAborted();
+    notify(result, check);
+    if (plan.cancellable) signal?.throwIfAborted();
+    const built = /* @__PURE__ */ new Set();
+    const returned = await firewall.enforce({
+      result,
+      text: check.text,
+      hook: check.hook,
+      ...check.toolName === void 0 ? {} : { toolName: check.toolName },
+      ...check.toolInput === void 0 ? {} : { toolInput: check.toolInput },
+      signal: signal ?? new AbortController().signal,
+      outcomes: options.outcomes,
+      block: () => {
+        const error = new FirewallBlockedException({
+          promptText: check.text,
+          hook: check.hook,
+          ...identity(check),
+          result
+        });
+        options.onBlocked?.(error);
+        throw error;
+      },
+      respond: (content) => {
+        const reply = respond(content, check);
+        built.add(reply);
+        return reply;
+      }
+    }, async () => {
+      const proceeded = await proceed();
+      built.add(proceeded);
+      return proceeded;
+    });
+    if (plan.cancellable) signal?.throwIfAborted();
+    if (built.has(returned)) return returned;
+    if (typeof returned !== "string") {
+      throw new FirewallMiddlewareError(
+        `the ${check.hook} handler returned a value that is not a reply; return next(), ctx.respond(content) or a string`
+      );
+    }
+    return respond(returned, check);
+  };
+  return (checks, proceed, respond, signal, decided) => checks.reduceRight(
+    (next, check) => () => one(check, next, respond, signal, decided),
+    proceed
+  )();
+}
+function toolInputOf(input) {
+  if (typeof input !== "string") return input;
+  try {
+    const parsed = JSON.parse(input);
+    return typeof parsed === "object" && parsed !== null ? parsed : input;
+  } catch (error) {
+    if (error instanceof SyntaxError) return input;
+    throw error;
+  }
+}
+function encodedLength(value) {
+  return new TextEncoder().encode(value).byteLength;
+}
+function replyText(content) {
+  if (typeof content === "string") return content;
+  try {
+    return JSON.stringify(content) ?? String(content);
+  } catch {
+    return String(content);
+  }
+}
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function stopped(finishReason) {
+  return isRecord(finishReason) ? { ...finishReason, unified: "stop", raw: void 0 } : "stop";
+}
+function withReply(result, text) {
+  const kept = (result.content ?? []).filter((part) => part?.type !== "text" && !part?.type?.startsWith("tool-"));
+  return {
+    ...result,
+    ...Array.isArray(result.content) ? { content: [{ type: "text", text }, ...kept] } : { text },
+    ...Array.isArray(result.toolCalls) ? { toolCalls: [] } : {},
+    finishReason: stopped(result.finishReason)
+  };
+}
+function repliedTurn(text) {
+  let replied = false;
+  return (chunk) => {
+    const part = chunk;
+    if (part?.type === "text-delta") {
+      if (replied) return [];
+      replied = true;
+      return [{ ...part, ...part.textDelta === void 0 ? { delta: text } : { textDelta: text } }];
+    }
+    if (part?.type?.startsWith("tool-") || part?.type === "raw") return [];
+    return part?.type === "finish" ? [{ ...part, finishReason: stopped(part.finishReason) }] : [chunk];
+  };
+}
+function replyEnding(model) {
+  return model?.specificationVersion === "v2" ? {
+    finishReason: "stop",
+    usage: { inputTokens: void 0, outputTokens: void 0, totalTokens: void 0 }
+  } : {
+    finishReason: { unified: "stop", raw: void 0 },
+    usage: {
+      inputTokens: { total: void 0, noCache: void 0, cacheRead: void 0, cacheWrite: void 0 },
+      outputTokens: { total: void 0, text: void 0, reasoning: void 0 }
+    }
+  };
+}
+function replyStream(model, text) {
+  return new ReadableStream({
+    start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "text-start", id: REPLY_TEXT_ID });
+      controller.enqueue({ type: "text-delta", id: REPLY_TEXT_ID, delta: text });
+      controller.enqueue({ type: "text-end", id: REPLY_TEXT_ID });
+      controller.enqueue({ type: "finish", ...replyEnding(model) });
+      controller.close();
+    }
+  });
+}
+var MAX_PROMPT_DISPLAY_LEN, FirewallBlockedException, REVIEW_COMPATIBILITY_ERROR_BRAND, ReviewCompatibilityError, OUTCOMES_COMPATIBILITY_ERROR_BRAND, OutcomesCompatibilityError, FirewallMiddlewareError, SilmarilApiError, HookLabel, FirewallHook, DEFAULT_HOOKS, INPUT_HOOKS, OUTPUT_HOOKS, ALL_HOOKS, FIREWALL_HOOK_TO_LABEL, FIREWALL_HOOK_VALUES, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_QUEUED, BACKGROUND_RETRIES, retryLimit, PendingVerdicts, enclosing, Deferred, REMEMBERED_LIMIT, Remembered, SLUG, LONE_SURROGATE, HOOKS, handlerIds, handlerCount, REPLY_TEXT_ID;
+var init_chunk_7TKT3DRJ = __esm({
+  "node_modules/@silmaril-security/sdk/dist/chunk-7TKT3DRJ.js"() {
     MAX_PROMPT_DISPLAY_LEN = 100;
     FirewallBlockedException = class _FirewallBlockedException extends Error {
       promptText;
@@ -97,7 +484,6 @@ var init_exceptions = __esm({
         return `Request blocked by Silmaril Firewall${decidedBy}: '${truncated}'`;
       }
     };
-    PromptBlockedException = FirewallBlockedException;
     REVIEW_COMPATIBILITY_ERROR_BRAND = /* @__PURE__ */ Symbol.for(
       "@silmaril-security/sdk/ReviewCompatibilityError"
     );
@@ -117,6 +503,29 @@ var init_exceptions = __esm({
           writable: false
         });
         Object.setPrototypeOf(this, _ReviewCompatibilityError.prototype);
+      }
+    };
+    OUTCOMES_COMPATIBILITY_ERROR_BRAND = /* @__PURE__ */ Symbol.for(
+      "@silmaril-security/sdk/OutcomesCompatibilityError"
+    );
+    OutcomesCompatibilityError = class _OutcomesCompatibilityError extends Error {
+      constructor(detail, options) {
+        super(`Silmaril outcomes compatibility error: ${detail}; the custom outcomes were not evaluated`, options);
+        this.name = "OutcomesCompatibilityError";
+        Object.defineProperty(this, OUTCOMES_COMPATIBILITY_ERROR_BRAND, {
+          value: true,
+          enumerable: false,
+          configurable: false,
+          writable: false
+        });
+        Object.setPrototypeOf(this, _OutcomesCompatibilityError.prototype);
+      }
+    };
+    FirewallMiddlewareError = class _FirewallMiddlewareError extends Error {
+      constructor(message) {
+        super(`Firewall: ${message}`);
+        this.name = "FirewallMiddlewareError";
+        Object.setPrototypeOf(this, _FirewallMiddlewareError.prototype);
       }
     };
     SilmarilApiError = class _SilmarilApiError extends Error {
@@ -140,32 +549,6 @@ var init_exceptions = __esm({
         Object.setPrototypeOf(this, _SilmarilApiError.prototype);
       }
     };
-  }
-});
-function resolveHooks(hooks) {
-  if (hooks === void 0) {
-    return DEFAULT_HOOKS;
-  }
-  const resolved = /* @__PURE__ */ new Set();
-  for (const h of hooks) {
-    if (!FIREWALL_HOOK_VALUES.has(h)) {
-      throw new Error(`Invalid FirewallHook value: ${String(h)}`);
-    }
-    resolved.add(h);
-  }
-  return resolved;
-}
-var HookLabel;
-var FirewallHook;
-var DEFAULT_HOOKS;
-var INPUT_HOOKS;
-var OUTPUT_HOOKS;
-var ALL_HOOKS;
-var FIREWALL_HOOK_TO_LABEL;
-var FIREWALL_HOOK_VALUES;
-var init_hooks = __esm({
-  "src/hooks.ts"() {
-    "use strict";
     HookLabel = {
       USER_INPUT: "user_input",
       SYSTEM_PROMPT: "system_prompt",
@@ -215,64 +598,6 @@ var init_hooks = __esm({
       [FirewallHook.LLM_END]: HookLabel.LLM_OUTPUT
     };
     FIREWALL_HOOK_VALUES = new Set(Object.values(FirewallHook));
-  }
-});
-function validateMode(value) {
-  if (value === void 0 || value === "shadow" || value === "warn" || value === "block") {
-    return value;
-  }
-  throw new Error("Firewall: mode must be shadow, warn, or block");
-}
-var init_modes = __esm({
-  "src/modes.ts"() {
-    "use strict";
-  }
-});
-function retryBudget(maxRetries) {
-  return Math.min(maxRetries, retryLimit.getStore() ?? maxRetries);
-}
-function conversationId(metadata) {
-  const value = metadata?.conversationId;
-  return typeof value === "string" && value.length > 0 ? value : void 0;
-}
-function validateLimit(name, value) {
-  if (!Number.isSafeInteger(value) || value < 1) {
-    throw new Error(`Firewall: ${name} must be a positive integer, got ${value}`);
-  }
-  return value;
-}
-function reportBackground(message, error) {
-  console.warn(`silmaril.firewall: ${message}`, ...error === void 0 ? [] : [error]);
-}
-function settled(gate, signal) {
-  return new Promise((resolve, reject) => {
-    const onAbort = () => reject(signal?.reason);
-    signal?.addEventListener("abort", onAbort, { once: true });
-    void gate.then(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    });
-  });
-}
-async function alongside(check, run, discard = () => void 0) {
-  const running = Promise.resolve().then(run);
-  try {
-    const [result] = await Promise.all([running, check]);
-    return result;
-  } catch (error) {
-    running.then(discard, () => void 0);
-    throw error;
-  }
-}
-var DEFAULT_MAX_CONCURRENT;
-var DEFAULT_MAX_QUEUED;
-var BACKGROUND_RETRIES;
-var retryLimit;
-var PendingVerdicts;
-var Deferred;
-var init_pending = __esm({
-  "src/pending.ts"() {
-    "use strict";
     DEFAULT_MAX_CONCURRENT = 32;
     DEFAULT_MAX_QUEUED = 64;
     BACKGROUND_RETRIES = 1;
@@ -288,6 +613,8 @@ var init_pending = __esm({
       depths = /* @__PURE__ */ new Map();
       outstanding = /* @__PURE__ */ new Set();
       waiting = [];
+      flushes = /* @__PURE__ */ new Set();
+      draining;
       running = 0;
       background = 0;
       /**
@@ -314,11 +641,36 @@ var init_pending = __esm({
         pending.then(release, release);
         return pending.catch((error) => {
           reportBackground("background classification failed", error);
+          if (isOutcomesCompatibilityError(error)) {
+            for (const flush of this.flushes) flush.unevaluated ??= error;
+          }
           return void 0;
         });
       }
-      /** Wait until every classification started so far has finished. */
+      /**
+       * Wait until every classification started so far has finished. Rejects with
+       * the first `OutcomesCompatibilityError` a background classification hit
+       * while this drain waited, which nothing else would surface; a later drain
+       * does not see it.
+       */
       async drain() {
+        const flush = {};
+        this.flushes.add(flush);
+        try {
+          do {
+            this.draining ??= this.settle().finally(() => {
+              this.draining = void 0;
+            });
+            await this.draining;
+          } while (this.outstanding.size > 0);
+        } finally {
+          this.flushes.delete(flush);
+        }
+        if (flush.unevaluated !== void 0) {
+          throw flush.unevaluated;
+        }
+      }
+      async settle() {
         while (this.outstanding.size > 0) {
           await Promise.allSettled([...this.outstanding]);
         }
@@ -392,10 +744,17 @@ var init_pending = __esm({
         });
       }
     };
+    enclosing = new AsyncLocalStorage();
     Deferred = class {
       scopes = /* @__PURE__ */ new Map();
       add(scope, promise) {
-        const verdict = { promise, passed: false, failed: false, failure: void 0 };
+        const verdict = {
+          promise,
+          deferredInside: enclosing.getStore() ?? [],
+          passed: false,
+          failed: false,
+          failure: void 0
+        };
         promise.then(
           () => {
             verdict.passed = true;
@@ -409,9 +768,14 @@ var init_pending = __esm({
         verdicts.push(verdict);
         this.scopes.set(scope, verdicts);
       }
-      /** Wait for every verdict in the scope and throw the first failure. */
+      /**
+       * Wait for the scope's verdicts and throw the first failure. A join made from
+       * inside a decision waits only for the verdicts deferred inside it.
+       */
       async join(scope) {
+        const inside = enclosing.getStore() ?? [];
         for (const verdict of [...this.scopes.get(scope) ?? []]) {
+          if (!inside.every((entered) => verdict.deferredInside.includes(entered))) continue;
           await verdict.promise.catch(() => void 0);
           if (verdict.failed) {
             throw verdict.failure;
@@ -447,25 +811,6 @@ var init_pending = __esm({
         this.scopes.clear();
       }
     };
-  }
-});
-async function digest(text) {
-  const bytes = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-async function verdictKey(message, threadId, mode) {
-  if (!threadId || !message.id) return void 0;
-  try {
-    return JSON.stringify([threadId, message.id, await digest(JSON.stringify([message.content, message.additional_kwargs])), mode]);
-  } catch {
-    return void 0;
-  }
-}
-var REMEMBERED_LIMIT;
-var Remembered;
-var init_verdicts = __esm({
-  "src/verdicts.ts"() {
-    "use strict";
     REMEMBERED_LIMIT = 1024;
     Remembered = class {
       entries = /* @__PURE__ */ new Map();
@@ -486,41 +831,16 @@ var init_verdicts = __esm({
         return value;
       }
     };
+    SLUG = /^[a-z][a-z0-9_]{0,63}$/;
+    LONE_SURROGATE = new RegExp("\\p{Cs}", "u");
+    HOOKS = new Set(Object.values(HookLabel).filter((hook) => hook !== HookLabel.UNKNOWN));
+    handlerIds = /* @__PURE__ */ new WeakMap();
+    handlerCount = 0;
+    REPLY_TEXT_ID = "silmaril-firewall-reply";
   }
 });
-function extractTextFromPrompts(prompts) {
-  return prompts.map((p) => p.trim()).filter((p) => p.length > 0).join("\n");
-}
-function extractTextFromToolInput(inputStr) {
-  return inputStr.trim();
-}
-function extractTextFromLLMResult(response) {
-  const parts = [];
-  for (const genList of response.generations ?? []) {
-    for (const gen of genList) {
-      const text = (gen.text ?? "").trim();
-      if (text) {
-        parts.push(text);
-      }
-    }
-  }
-  return parts.join("\n");
-}
-function extractTextFromDocuments(documents) {
-  const parts = [];
-  for (const doc of documents) {
-    const text = (doc.pageContent ?? "").trim();
-    if (text) {
-      parts.push(text);
-    }
-  }
-  return parts.join("\n");
-}
-var init_extract = __esm({
-  "src/utils/extract.ts"() {
-    "use strict";
-  }
-});
+
+// node_modules/@silmaril-security/sdk/dist/chunk-DS7IZJX2.js
 function record(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
 }
@@ -546,11 +866,9 @@ function rejectConversationOptions(options) {
     throw new TypeError("conversationId/conversation_id was removed. Pass the native configurable.thread_id when invoking the agent or runnable instead.");
   }
 }
-var NO_THREAD_IDS;
-var RunThreadIdentity;
-var init_thread_identity = __esm({
-  "src/adapters/thread-identity.ts"() {
-    "use strict";
+var NO_THREAD_IDS, RunThreadIdentity;
+var init_chunk_DS7IZJX2 = __esm({
+  "node_modules/@silmaril-security/sdk/dist/chunk-DS7IZJX2.js"() {
     NO_THREAD_IDS = Object.freeze([]);
     RunThreadIdentity = class {
       constructor(boundIdentity, currentConfig = () => void 0) {
@@ -657,11 +975,45 @@ var init_thread_identity = __esm({
     };
   }
 });
+
+// node_modules/@silmaril-security/sdk/dist/adapters/langchain.js
 var langchain_exports = {};
 __export(langchain_exports, {
   createLangChainHandler: () => createLangChainHandler,
   protectLangChainRunnable: () => protectLangChainRunnable
 });
+function extractTextFromPrompts(prompts) {
+  return prompts.map((p) => p.trim()).filter((p) => p.length > 0).join("\n");
+}
+function extractTextFromToolInput(inputStr) {
+  return inputStr.trim();
+}
+function extractTextFromLLMResult(response) {
+  const parts = [];
+  for (const genList of response.generations ?? []) {
+    for (const gen of genList) {
+      const text = (gen.text ?? "").trim();
+      if (text) {
+        parts.push(text);
+      }
+    }
+  }
+  return parts.join("\n");
+}
+function extractTextFromDocuments(documents) {
+  const parts = [];
+  for (const doc of documents) {
+    const text = (doc.pageContent ?? "").trim();
+    if (text) {
+      parts.push(text);
+    }
+  }
+  return parts.join("\n");
+}
+function toolOutputText(output) {
+  const message = output;
+  return typeof message === "object" && message !== null && typeof message._getType === "function" ? extractMessageText(message.content) : String(output);
+}
 function getMessageRole(message) {
   if (typeof message.role === "string") {
     return message.role.toLowerCase();
@@ -699,9 +1051,9 @@ function findLastUserMessage2(messages) {
   return void 0;
 }
 async function createLangChainHandler(firewall, options = {}) {
-  return buildLangChainHandler(firewall, options);
+  return buildLangChainHandler(firewall, withOutcomeSnapshot(options));
 }
-async function buildLangChainHandler(firewall, options, boundIdentity, hold) {
+async function buildLangChainHandler(firewall, options, boundIdentity, hold, native = false) {
   rejectConversationOptions(options);
   const { ensureConfig } = await import("@langchain/core/runnables");
   const threads = new RunThreadIdentity(boundIdentity, () => ensureConfig());
@@ -712,6 +1064,8 @@ async function buildLangChainHandler(firewall, options, boundIdentity, hold) {
       deferred.drop(runId);
     }
   };
+  const toolNames = /* @__PURE__ */ new Map();
+  const MAX_TOOL_NAMES = 4096;
   let finishRun = (runId) => {
     dropScope(runId);
     threads.finish(runId);
@@ -736,8 +1090,12 @@ async function buildLangChainHandler(firewall, options, boundIdentity, hold) {
   };
   const parallel = options.parallel ?? false;
   const background = (requestedMode === "shadow" || requestedMode === "warn") && failOpen;
-  const report = (result, text, hookLabel, runId, toolName) => {
-    const blocked = result.action !== "allow";
+  const outcomesKey = firewall.outcomesHash(
+    FIREWALL_HOOK_TO_LABEL[FirewallHook.CHAT_MODEL_START],
+    options.outcomes
+  );
+  outcomesKey.catch(() => void 0);
+  const notify = (result, text, hookLabel, runId, toolName) => {
     const effectiveMode2 = requestedMode ?? result.mode ?? "block";
     fireOnClassify({
       hook: hookLabel,
@@ -745,27 +1103,51 @@ async function buildLangChainHandler(firewall, options, boundIdentity, hold) {
       runId,
       text,
       result,
-      blocked,
+      blocked: result.action !== "allow",
       mode: effectiveMode2,
       shadowMode: effectiveMode2 === "shadow"
     });
-    if (!blocked || effectiveMode2 !== "block") {
-      return;
-    }
-    throw new FirewallBlockedException({
+  };
+  const report = async (result, text, hookLabel, runId, request, answers, toolName, toolInput) => {
+    notify(result, text, hookLabel, runId, toolName);
+    const blocked = () => new FirewallBlockedException({
       promptText: text,
       runId,
       hook: hookLabel,
       ...toolName !== void 0 ? { toolName } : {},
       result
     });
+    const returned = await firewall.enforce({
+      result,
+      text,
+      hook: hookLabel,
+      ...toolName !== void 0 ? { toolName } : {},
+      ...toolInput !== void 0 ? { toolInput } : {},
+      ...request.metadata !== void 0 ? { metadata: request.metadata } : {},
+      signal: boundIdentity?.signal ?? new AbortController().signal,
+      outcomes: options.outcomes,
+      block: () => {
+        throw blocked();
+      },
+      respond: (content) => {
+        if (!answers) throw blocked();
+        return new OutcomeReply(blocked(), content, handler);
+      }
+    }, async () => void 0);
+    if (returned instanceof OutcomeReply) {
+      throw returned;
+    }
+    if (returned !== void 0) {
+      throw answers ? new OutcomeReply(blocked(), returned, handler) : blocked();
+    }
+    return result.action === "allow" || (requestedMode ?? result.mode ?? "block") !== "block";
   };
-  const classifyEvent = async (text, hookLabel, runId, request, toolName) => {
+  const classifyEvent = async (text, hookLabel, runId, request, toolName, queue, answers, toolInput) => {
     let result;
     try {
-      result = await firewall.classify(text, request);
+      result = await queue(() => firewall.classify(text, request));
     } catch (err) {
-      if (isReviewCompatibilityError(err)) {
+      if (isReviewCompatibilityError(err) || isOutcomesCompatibilityError(err)) {
         throw err;
       }
       if (!failOpen) {
@@ -774,8 +1156,7 @@ async function buildLangChainHandler(firewall, options, boundIdentity, hold) {
       logger("classification failed, allowing prompt through", err);
       return false;
     }
-    report(result, text, hookLabel, runId, toolName);
-    return true;
+    return report(result, text, hookLabel, runId, request, answers, toolName, toolInput);
   };
   const settle = (runId) => deferred.join(threads.root(runId));
   const holdModelStart = () => {
@@ -798,7 +1179,8 @@ async function buildLangChainHandler(firewall, options, boundIdentity, hold) {
       throw error;
     }
   };
-  const classify = async (text, hook, runId, toolName, onAllowed) => {
+  const classify = async (text, hook, runId, toolName, onAllowed, toolInput) => {
+    const answers = hold !== void 0 && (native || threads.root(runId) === runId);
     const request = {
       hook,
       metadata: {
@@ -806,29 +1188,31 @@ async function buildLangChainHandler(firewall, options, boundIdentity, hold) {
         ...threads.get(runId) === void 0 ? {} : { conversationId: threads.get(runId) }
       },
       ...requestedMode !== void 0 ? { mode: requestedMode } : {},
-      ...toolName !== void 0 ? { toolName } : {}
+      ...toolName !== void 0 ? { toolName } : {},
+      ...options.outcomes !== void 0 ? { outcomes: options.outcomes } : {}
     };
     const conversation = conversationId(request.metadata);
-    const check = async () => {
-      if (await classifyEvent(text, hook, runId, request, toolName)) onAllowed?.();
+    const check = async (queue = (call) => call()) => {
+      if (await classifyEvent(text, hook, runId, request, toolName, queue, answers, toolInput)) onAllowed?.();
     };
+    const queued = (call) => firewall.pending.submit(call, conversation);
     try {
       if (background) {
         void firewall.observe(text, request).then((result) => {
           if (result !== void 0) {
-            report(result, text, hook, runId, toolName);
+            notify(result, text, hook, runId, toolName);
             onAllowed?.();
           }
         });
       } else if (!parallel) {
         await check();
       } else if (DEFERRED_LABELS.has(hook)) {
-        const verdict = firewall.pending.submit(check, conversation);
+        const verdict = decision(() => check(queued));
         deferred.add(threads.root(runId), verdict);
         hold?.add(HOLD, verdict);
       } else {
         await settle(runId);
-        await firewall.pending.submit(check, conversation);
+        await check(queued);
       }
     } catch (error) {
       finishRun(runId);
@@ -948,7 +1332,7 @@ async function buildLangChainHandler(firewall, options, boundIdentity, hold) {
       if (enabledHooks.has(FirewallHook.CHAT_MODEL_START)) {
         const lastUser = findLastUserMessage2(batches.flat());
         const text = lastUser ? extractMessageText(lastUser.content).trim() : "";
-        const key = lastUser === void 0 ? void 0 : await verdictKey(lastUser, threads.get(runId), requestedMode);
+        const key = lastUser === void 0 ? void 0 : await verdictKey(lastUser, threads.get(runId), requestedMode, outcomesKey);
         if (text && firewall.verdicts.get(key) !== false) {
           await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.CHAT_MODEL_START], runId, void 0, () => {
             if (key !== void 0) firewall.verdicts.set(key, false);
@@ -978,18 +1362,33 @@ async function buildLangChainHandler(firewall, options, boundIdentity, hold) {
         started();
       }
     }
-    async handleToolStart(tool, inputStr, runId, parentRunId, tags, metadata) {
+    async handleToolStart(tool, inputStr, runId, parentRunId, tags, metadata, runName) {
+      const toolName = tool?.name ?? tool?.kwargs?.name ?? runName;
+      if (toolName !== void 0) {
+        toolNames.set(runId, toolName);
+        if (toolNames.size > MAX_TOOL_NAMES) toolNames.delete(toolNames.keys().next().value);
+      }
       const run = this.getRunById(runId) ?? this._createRunForToolStart(
-        serialized(tool, tool?.name ?? "tool"),
+        serialized(tool, toolName ?? "tool"),
         inputStr,
         runId,
         parentRunId,
         tags,
-        metadata
+        metadata,
+        toolName
       );
       if (includeTool && enabledHooks.has(FirewallHook.TOOL_START)) {
         const text = extractTextFromToolInput(inputStr);
-        if (text) await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.TOOL_START], runId, tool?.name);
+        if (text) {
+          await classify(
+            text,
+            FIREWALL_HOOK_TO_LABEL[FirewallHook.TOOL_START],
+            runId,
+            toolName,
+            void 0,
+            toolInputOf(inputStr)
+          );
+        }
       }
       return run;
     }
@@ -1024,8 +1423,9 @@ async function buildLangChainHandler(firewall, options, boundIdentity, hold) {
       try {
         if (!this.getRunById(runId)) this._createRunForToolStart(serialized(void 0, "tool"), "", runId);
         if (includeTool && enabledHooks.has(FirewallHook.TOOL_END)) {
-          const text = String(output).trim();
-          if (text) await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.TOOL_END], runId, kwargs?.name);
+          const text = toolOutputText(output).trim();
+          const toolName = kwargs?.name ?? toolNames.get(runId);
+          if (text) await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.TOOL_END], runId, toolName);
         }
         await settleRoot(runId);
         return await super.handleToolEnd(output, runId);
@@ -1096,9 +1496,13 @@ async function buildLangChainHandler(firewall, options, boundIdentity, hold) {
   const handler = new SilmarilFirewallHandler();
   finishRun = (runId) => {
     dropScope(runId);
+    toolNames.delete(runId);
     handler.finishRun(runId);
   };
-  handlerCleanups.set(handler, () => handler.finishAll());
+  handlerCleanups.set(handler, () => {
+    toolNames.clear();
+    handler.finishAll();
+  });
   if (hold !== void 0) handlerHolds.set(handler, hold);
   return handler;
 }
@@ -1139,15 +1543,97 @@ async function* withheld(upstream, holds) {
     await iterator.return?.();
   }
 }
-async function protectLangChainRunnable(firewall, runnable, options = {}) {
+function answering(runnable, isBinding) {
+  const seen = /* @__PURE__ */ new Set();
+  let inner = runnable;
+  for (; ; ) {
+    if (seen.has(inner)) throw new TypeError("Cannot protect cyclic runnable bindings");
+    seen.add(inner);
+    if (isBinding(inner)) {
+      inner = inner.bound;
+    } else if (typeof inner === "object" && inner !== null && "runnable" in inner && Array.isArray(inner.fallbacks)) {
+      inner = inner.runnable;
+    } else {
+      return inner;
+    }
+  }
+}
+function isTool(runnable) {
+  const candidate = runnable;
+  return typeof candidate === "object" && candidate !== null && Array.isArray(candidate.lc_namespace) && candidate.lc_namespace[1] === "tools" && "schema" in candidate && typeof candidate._call === "function";
+}
+function modelType(runnable) {
+  const model = runnable;
+  return typeof model._modelType === "function" ? model._modelType() : void 0;
+}
+function identifiedCall(call) {
+  const { id, name } = call ?? {};
+  return typeof id === "string" && id !== "" ? { id, ...typeof name === "string" ? { name } : {} } : void 0;
+}
+function toolCallOf(input, config) {
+  const given = input;
+  const passed = typeof given === "object" && given !== null && given.type === "tool_call" ? identifiedCall(given) : void 0;
+  return passed ?? identifiedCall(config?.toolCall);
+}
+function isContentBlocks(content) {
+  return Array.isArray(content) && content.length > 0 && content.every((block) => typeof block === "object" && block !== null && typeof block.type === "string");
+}
+async function protectLangChainRunnable(firewall, runnable, adapterOptions = {}) {
+  const options = withOutcomeSnapshot(adapterOptions);
   rejectConversationOptions(options);
-  const { RunnableBinding, RunnableRetry, ensureConfig, mergeConfigs } = await import("@langchain/core/runnables");
-  const { IterableReadableStream } = await import("@langchain/core/utils/stream");
+  firewall.declaredRules(options.outcomes);
+  const { Runnable: BaseRunnable, RunnableBinding, RunnableRetry, ensureConfig, mergeConfigs } = await import("@langchain/core/runnables");
+  const { IterableReadableStream, concat } = await import("@langchain/core/utils/stream");
+  const { AIMessage, AIMessageChunk, ToolMessage, isBaseMessage, isBaseMessageChunk } = await import("@langchain/core/messages");
+  const inner = answering(runnable, RunnableBinding.isRunnableBinding);
+  const chatModel = modelType(inner) === "base_chat_model";
+  const llm = modelType(inner) === "base_llm";
+  const tool = isTool(inner);
+  const toolName = tool ? inner.name : void 0;
+  const replied = (error, answerers, streamed, call) => {
+    if (!(error instanceof OutcomeReply) || !answerers.includes(error.answerer)) throw error;
+    const { content } = error;
+    if (tool && call !== void 0) {
+      if (content?.lg_name === "Command") {
+        throw new FirewallMiddlewareError("a Command cannot answer a tool call; reply with content or a ToolMessage");
+      }
+      const own = isBaseMessage(content) && ToolMessage.isInstance(content) ? content : void 0;
+      const name = toolName ?? call.name ?? own?.name;
+      return new ToolMessage({
+        content: isBaseMessage(content) ? content.content : isContentBlocks(content) ? content : replyText(content),
+        tool_call_id: call.id,
+        ...name === void 0 ? {} : { name },
+        ...own?.artifact === void 0 ? {} : { artifact: own.artifact },
+        ...own?.status === void 0 ? {} : { status: own.status },
+        ...own === void 0 ? {} : {
+          additional_kwargs: own.additional_kwargs,
+          response_metadata: own.response_metadata,
+          ...own.metadata === void 0 ? {} : { metadata: own.metadata }
+        }
+      });
+    }
+    if (!chatModel) return content;
+    if (isBaseMessage(content)) {
+      if (!streamed || isBaseMessageChunk(content)) return content;
+      const { tool_calls, usage_metadata } = content;
+      return new AIMessageChunk({
+        content: content.content,
+        additional_kwargs: content.additional_kwargs,
+        response_metadata: content.response_metadata,
+        ...content.id === void 0 ? {} : { id: content.id },
+        ...content.name === void 0 ? {} : { name: content.name },
+        ...tool_calls === void 0 ? {} : { tool_calls },
+        ...usage_metadata === void 0 ? {} : { usage_metadata }
+      });
+    }
+    return streamed ? new AIMessageChunk(replyText(content)) : new AIMessage(replyText(content));
+  };
   const configFactories = [async (config) => {
     const effective = ensureConfig(config);
     const handler = await buildLangChainHandler(firewall, options, {
-      threadId: validThreadId(effective.configurable?.thread_id)
-    }, new Deferred());
+      threadId: validThreadId(effective.configurable?.thread_id),
+      signal: effective.signal
+    }, new Deferred(), chatModel || llm || tool);
     return { callbacks: [handler] };
   }];
   class ProtectedBinding extends RunnableBinding {
@@ -1162,6 +1648,7 @@ async function protectLangChainRunnable(firewall, runnable, options = {}) {
       const config = await scoped._mergeConfig(...configs);
       return {
         config,
+        created,
         holds: created.flatMap((handler) => handlerHolds.get(handler) ?? []),
         dispose: () => {
           for (const handler of created) handlerCleanups.get(handler)?.();
@@ -1172,9 +1659,20 @@ async function protectLangChainRunnable(firewall, runnable, options = {}) {
       const scoped = await this.scopedConfig(options2, this.kwargs);
       try {
         return await this.bound.invoke(input, scoped.config);
+      } catch (error) {
+        return replied(error, scoped.created, false, toolCallOf(input, options2));
       } finally {
         scoped.dispose();
       }
+    }
+    batch(inputs, options2, batchOptions) {
+      const { maxConcurrency } = this.config;
+      return BaseRunnable.prototype.batch.call(
+        this,
+        inputs,
+        options2,
+        maxConcurrency === void 0 ? batchOptions : { ...batchOptions, maxConcurrency }
+      );
     }
     async stream(input, options2) {
       const scoped = await this.scopedConfig(ensureConfig(options2), this.kwargs);
@@ -1183,11 +1681,21 @@ async function protectLangChainRunnable(firewall, runnable, options = {}) {
         upstream = await this.bound.stream(input, scoped.config);
       } catch (error) {
         scoped.dispose();
-        throw error;
+        const reply = replied(error, scoped.created, true, toolCallOf(input, options2));
+        return IterableReadableStream.fromAsyncGenerator((async function* () {
+          yield reply;
+        })());
       }
       const managed = async function* () {
+        let delivered = false;
         try {
-          yield* withheld(upstream, scoped.holds);
+          for await (const next of withheld(upstream, scoped.holds)) {
+            delivered = true;
+            yield next;
+          }
+        } catch (error) {
+          if (delivered) throw error;
+          yield replied(error, scoped.created, true, toolCallOf(input, options2));
         } finally {
           scoped.dispose();
         }
@@ -1197,6 +1705,36 @@ async function protectLangChainRunnable(firewall, runnable, options = {}) {
     async *_streamIterator(input, options2) {
       const stream = await this.stream(input, options2);
       yield* stream;
+    }
+    async *transform(generator, options2) {
+      const scoped = await this.scopedConfig(ensureConfig(options2), this.kwargs);
+      let delivered = false;
+      let merged;
+      let mergeable = true;
+      const inputs = (async function* () {
+        for await (const input of generator) {
+          if (mergeable) {
+            try {
+              merged = merged === void 0 ? input : concat(merged, input);
+            } catch {
+              merged = void 0;
+              mergeable = false;
+            }
+          }
+          yield input;
+        }
+      })();
+      try {
+        for await (const next of withheld(this.bound.transform(inputs, scoped.config), scoped.holds)) {
+          delivered = true;
+          yield next;
+        }
+      } catch (error) {
+        if (delivered) throw error;
+        yield replied(error, scoped.created, true, toolCallOf(merged, options2));
+      } finally {
+        scoped.dispose();
+      }
     }
     withConfig(config) {
       return new ProtectedBinding({ bound: this.bound, config: mergeConfigs(this.config, config), configFactories });
@@ -1242,22 +1780,28 @@ async function protectLangChainRunnable(firewall, runnable, options = {}) {
   }
   return new ComposableBinding({ bound: installBoundary(runnable), config: {} });
 }
-var handlerCleanups;
-var handlerHolds;
-var HOLD;
-var MAX_WITHHELD_CHUNKS;
-var USER_ROLES;
-var DEFERRED_LABELS;
+var OutcomeReply, handlerCleanups, handlerHolds, HOLD, MAX_WITHHELD_CHUNKS, USER_ROLES, DEFERRED_LABELS;
 var init_langchain = __esm({
-  "src/adapters/langchain.ts"() {
-    "use strict";
-    init_exceptions();
-    init_hooks();
-    init_modes();
-    init_pending();
-    init_extract();
-    init_thread_identity();
-    init_verdicts();
+  "node_modules/@silmaril-security/sdk/dist/adapters/langchain.js"() {
+    init_chunk_DS7IZJX2();
+    init_chunk_7TKT3DRJ();
+    OutcomeReply = class _OutcomeReply extends FirewallBlockedException {
+      constructor(blocked, content, answerer) {
+        super({
+          promptText: blocked.promptText,
+          ...blocked.runId === void 0 ? {} : { runId: blocked.runId },
+          ...blocked.hook === void 0 ? {} : { hook: blocked.hook },
+          ...blocked.toolName === void 0 ? {} : { toolName: blocked.toolName },
+          ...blocked.result === void 0 ? {} : { result: blocked.result }
+        });
+        this.content = content;
+        this.answerer = answerer;
+        Object.setPrototypeOf(this, _OutcomeReply.prototype);
+        this.message = `${blocked.message}; an outcome handler supplied a reply`;
+      }
+      content;
+      answerer;
+    };
     handlerCleanups = /* @__PURE__ */ new WeakMap();
     handlerHolds = /* @__PURE__ */ new WeakMap();
     HOLD = "invocation";
@@ -1269,10 +1813,128 @@ var init_langchain = __esm({
     ]);
   }
 });
-init_exceptions();
-init_hooks();
-init_modes();
-init_pending();
+
+// src/classification-deadline.ts
+function withClassificationDeadline(timeoutMs, classify) {
+  const signal = AbortSignal.timeout(Math.min(timeoutMs, 8e3));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve().then(() => classify(signal)).then(
+      (result) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(result);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      }
+    );
+  });
+}
+
+// node_modules/@silmaril-security/sdk/dist/chunk-V7XOT6HO.js
+var links = /* @__PURE__ */ new WeakMap();
+function linkUpstream(params) {
+  const controller = new AbortController();
+  const { signal, release } = either(params.abortSignal, controller);
+  const linked = { ...params, abortSignal: signal };
+  links.set(linked, release === void 0 ? { controller } : { controller, release });
+  return linked;
+}
+function abortUpstream(params, reason) {
+  links.get(params)?.controller.abort(reason);
+}
+async function linkedCall(params, call) {
+  try {
+    return await call();
+  } finally {
+    links.get(params)?.release?.();
+  }
+}
+async function linkedStream(params, call) {
+  const release = links.get(params)?.release;
+  if (release === void 0) {
+    return call();
+  }
+  let result;
+  try {
+    result = await call();
+  } catch (error) {
+    release();
+    throw error;
+  }
+  return { ...result, stream: releasing(result.stream, release) };
+}
+function releasing(stream, release) {
+  const reader = stream.getReader();
+  return new ReadableStream({
+    async pull(controller) {
+      try {
+        const next = await reader.read();
+        if (next.done) {
+          release();
+          reader.releaseLock();
+          controller.close();
+        } else {
+          controller.enqueue(next.value);
+        }
+      } catch (error) {
+        release();
+        reader.releaseLock();
+        throw error;
+      }
+    },
+    async cancel(reason) {
+      release();
+      try {
+        await reader.cancel(reason);
+      } finally {
+        reader.releaseLock();
+      }
+    }
+  }, { highWaterMark: 0 });
+}
+function either(caller, controller) {
+  if (caller === void 0) {
+    return { signal: controller.signal };
+  }
+  const any = AbortSignal.any;
+  if (any !== void 0) {
+    return { signal: any.call(AbortSignal, [caller, controller.signal]) };
+  }
+  if (caller.aborted) {
+    controller.abort(caller.reason);
+    return { signal: controller.signal };
+  }
+  const follow = () => controller.abort(caller.reason);
+  caller.addEventListener("abort", follow, { once: true });
+  return { signal: controller.signal, release: () => caller.removeEventListener("abort", follow) };
+}
+
+// node_modules/@silmaril-security/sdk/dist/chunk-OS5YE34S.js
+init_chunk_7TKT3DRJ();
+var MAX_HELD_OUTPUT_BYTES = 32 * 1048576;
+var HELD_PART_OVERHEAD_BYTES = 64;
+var CIRCULAR_PART_BYTES = 1024;
+var TURN_FRAME_PARTS = /* @__PURE__ */ new Set(["stream-start", "response-metadata", "finish", "error"]);
+function heldPartSize(part) {
+  let binary = 0;
+  let serialized;
+  try {
+    serialized = JSON.stringify(part, (_key, value) => {
+      if (ArrayBuffer.isView(value)) {
+        binary += value.byteLength;
+        return void 0;
+      }
+      return typeof value === "bigint" ? value.toString() : value;
+    });
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return CIRCULAR_PART_BYTES;
+  }
+  return HELD_PART_OVERHEAD_BYTES + binary + (serialized === void 0 ? 0 : encodedLength(serialized));
+}
 function stringifyToolValue(value) {
   if (value === null || value === void 0) {
     return "";
@@ -1286,7 +1948,7 @@ function stringifyToolValue(value) {
     return String(value);
   }
 }
-function isRecord(value) {
+function isRecord2(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function extractContentText(content) {
@@ -1322,7 +1984,7 @@ function iterateToolResultParts(message) {
   return out;
 }
 function stringifyToolResult(value) {
-  if (!isRecord(value)) {
+  if (!isRecord2(value)) {
     return stringifyToolValue(value);
   }
   if ((value.type === "text" || value.type === "error-text") && typeof value.value === "string") {
@@ -1332,7 +1994,7 @@ function stringifyToolResult(value) {
     return stringifyToolValue(value.value);
   }
   if (value.type === "content" && Array.isArray(value.value)) {
-    return value.value.map((part) => isRecord(part) && part.type === "text" && typeof part.text === "string" ? part.text : "").filter((text) => text.length > 0).join(" ");
+    return value.value.map((part) => isRecord2(part) && part.type === "text" && typeof part.text === "string" ? part.text : "").filter((text) => text.length > 0).join(" ");
   }
   return stringifyToolValue(value);
 }
@@ -1345,155 +2007,179 @@ function findLastUserMessage(messages) {
   }
   return void 0;
 }
-function createMiddleware(firewall, options = {}) {
+function promptChecks(prompt) {
+  const last = prompt[prompt.length - 1];
+  if (last === void 0) {
+    return [];
+  }
+  if (last.role.toLowerCase() === "tool") {
+    return iterateToolResultParts(last).map((part) => ({ ...part, hook: HookLabel.TOOL_RESPONSE }));
+  }
+  const lastUser = findLastUserMessage(prompt);
+  const text = lastUser === void 0 ? "" : extractContentText(lastUser.content).trim();
+  return text ? [{ text, hook: HookLabel.USER_INPUT }] : [];
+}
+function resultChecks(result, scanOutput, scanToolCalls) {
+  const content = Array.isArray(result.content) ? result.content : [];
+  const text = typeof result.text === "string" ? result.text : content.filter((part) => part?.type === "text").map((part) => part.text ?? "").join("");
+  const checks = scanOutput && text.length > 0 ? [{ text, hook: HookLabel.LLM_OUTPUT }] : [];
+  if (!scanToolCalls) {
+    return checks;
+  }
+  const toolCalls = Array.isArray(result.toolCalls) ? result.toolCalls : content.filter((part) => part?.type === "tool-call");
+  for (const call of toolCalls) {
+    if (!call || typeof call !== "object") {
+      continue;
+    }
+    const toolInput = call.args !== void 0 ? call.args : call.input;
+    checks.push({
+      text: typeof toolInput === "string" ? toolInput : stringifyToolValue(toolInput),
+      hook: HookLabel.TOOL_CALL,
+      toolName: typeof call.toolName === "string" ? call.toolName : void 0,
+      toolCallId: typeof call.toolCallId === "string" ? call.toolCallId : void 0,
+      toolInput: toolInputOf(toolInput)
+    });
+  }
+  return checks;
+}
+function createMiddleware(firewall, middlewareOptions = {}) {
+  const options = withOutcomeSnapshot(middlewareOptions);
   const scanInput = options.scanInput ?? true;
   const scanOutput = options.scanOutput ?? true;
   const parallel = options.parallel ?? false;
   const requestedMode = validateMode(options.mode) ?? (options.shadowMode === void 0 ? firewall.mode : options.shadowMode ? "shadow" : "block");
   const background = (requestedMode === "shadow" || requestedMode === "warn") && options.failOpen !== false;
-  const classifyOrBlock = async (text, hook, context = { toolName: void 0, toolCallId: void 0 }) => {
-    if (!text.trim()) {
-      return;
-    }
-    const { toolName } = context;
-    const request = {
-      hook,
-      ...toolName !== void 0 ? { toolName } : {},
-      ...requestedMode !== void 0 ? { mode: requestedMode } : {}
-    };
-    if (background) {
-      void firewall.observe(text, request).then((result) => {
-        if (result !== void 0) report(result, text, hook, context);
-      }).catch((error) => reportBackground("onClassify callback threw", error));
-      return;
-    }
-    const classify = () => firewall.classify(text, request);
-    report(await (parallel ? firewall.pending.submit(classify) : classify()), text, hook, context);
-  };
-  const report = (result, text, hook, context) => {
-    const { toolName, toolCallId } = context;
-    const blocked = result.action !== "allow";
-    const effectiveMode2 = requestedMode ?? result.mode ?? "block";
-    const commonEventFields = {
-      hook,
-      ...toolName !== void 0 ? { toolName } : {},
-      ...toolCallId !== void 0 ? { toolCallId } : {},
-      text,
-      result
-    };
-    options.onClassify?.({
-      ...commonEventFields,
-      blocked,
-      mode: effectiveMode2,
-      shadowMode: effectiveMode2 === "shadow"
-    });
-    if (!blocked || effectiveMode2 !== "block") {
-      return;
-    }
-    const err = new FirewallBlockedException({
-      promptText: text,
-      hook,
-      ...toolName !== void 0 ? { toolName } : {},
-      ...toolCallId !== void 0 ? { toolCallId } : {},
-      result
-    });
-    options.onBlocked?.(err);
-    throw err;
-  };
-  const scanPrompt = async (prompt) => {
-    if (prompt.length === 0) {
-      return;
-    }
-    const last = prompt[prompt.length - 1];
-    const role = last.role.toLowerCase();
-    if (role === "tool") {
-      for (const { text: text2, toolName, toolCallId } of iterateToolResultParts(last)) {
-        await classifyOrBlock(text2, HookLabel.TOOL_RESPONSE, { toolName, toolCallId });
-      }
-      return;
-    }
-    const lastUser = findLastUserMessage(prompt);
-    if (!lastUser) {
-      return;
-    }
-    const text = extractContentText(lastUser.content).trim();
-    if (!text) {
-      return;
-    }
-    await classifyOrBlock(text, HookLabel.USER_INPUT);
-  };
-  const scanGenerateResult = async (result) => {
-    const content = Array.isArray(result.content) ? result.content : [];
-    const text = typeof result.text === "string" ? result.text : content.filter((part) => part?.type === "text").map((part) => part.text ?? "").join("");
-    if (scanOutput && text.length > 0) {
-      await classifyOrBlock(text, HookLabel.LLM_OUTPUT);
-    }
-    const toolCalls = Array.isArray(result.toolCalls) ? result.toolCalls : content.filter((part) => part?.type === "tool-call");
-    if (options.scanToolCalls) {
-      for (const call of toolCalls) {
-        if (!call || typeof call !== "object") {
-          continue;
-        }
-        const toolInput = call.args !== void 0 ? call.args : call.input;
-        const args = typeof toolInput === "string" ? toolInput : stringifyToolValue(toolInput);
-        const toolName = typeof call.toolName === "string" ? call.toolName : void 0;
-        const toolCallId = typeof call.toolCallId === "string" ? call.toolCallId : void 0;
-        if (args.trim()) {
-          await classifyOrBlock(args, HookLabel.TOOL_CALL, { toolName, toolCallId });
-        }
-      }
-    }
-  };
-  const guarded = async (prompt, run, discard) => {
-    if (!scanInput) {
+  firewall.declaredRules(options.outcomes);
+  const enforce = createEnforcer(firewall, options, { mode: requestedMode, background, parallel, cancellable: true });
+  const holdsOutput = (requestedMode === void 0 || requestedMode === "block") && firewall.rules(HookLabel.LLM_OUTPUT, options.outcomes).size > 0;
+  const guarded = async (params, run, respond, discard) => {
+    const start = () => {
+      params.abortSignal?.throwIfAborted();
       return run();
+    };
+    if (!scanInput) {
+      return start();
     }
-    if (parallel) {
-      return alongside(scanPrompt(prompt), run, discard);
-    }
-    await scanPrompt(prompt);
-    return run();
+    params.abortSignal?.throwIfAborted();
+    return alongside(
+      (join2, decided) => enforce(promptChecks(params.prompt ?? []), join2, respond, params.abortSignal, decided),
+      start,
+      parallel,
+      discard,
+      (reason) => abortUpstream(params, reason)
+    );
   };
-  return {
+  const middleware = {
     specificationVersion: "v3",
     middlewareVersion: "v2",
+    async transformParams({ params }) {
+      return linkUpstream(params);
+    },
     async wrapGenerate({
       params,
-      doGenerate
+      doGenerate,
+      model
     }) {
-      const result = await guarded(params.prompt ?? [], doGenerate);
-      await scanGenerateResult(result);
-      return result;
+      let generated;
+      const result = await guarded(
+        params,
+        async () => {
+          generated = await doGenerate();
+          return generated;
+        },
+        (content) => ({
+          content: [{ type: "text", text: replyText(content) }],
+          ...replyEnding(model),
+          warnings: []
+        })
+      );
+      if (result !== generated) {
+        return result;
+      }
+      params.abortSignal?.throwIfAborted();
+      const checked = await enforce(
+        resultChecks(result, scanOutput, options.scanToolCalls ?? false),
+        async () => result,
+        (content) => withReply(result, replyText(content)),
+        params.abortSignal
+      );
+      params.abortSignal?.throwIfAborted();
+      return checked;
     },
     async wrapStream({
       params,
-      doStream
+      doStream,
+      model
     }) {
-      const { stream, ...rest } = await guarded(params.prompt ?? [], doStream, (started) => {
-        void started.stream.cancel().catch(() => void 0);
-      });
-      if (!scanOutput) {
-        return { stream, ...rest };
+      let streamed;
+      const started = await guarded(
+        params,
+        async () => {
+          streamed = await doStream();
+          return streamed;
+        },
+        (content) => ({ stream: replyStream(model, replyText(content)) }),
+        (discarded) => {
+          void discarded.stream.cancel().catch(() => void 0);
+        }
+      );
+      if (started !== streamed) {
+        return started;
       }
+      if (params.abortSignal?.aborted) {
+        void started.stream.cancel().catch(() => void 0);
+        params.abortSignal.throwIfAborted();
+      }
+      if (!scanOutput) {
+        return started;
+      }
+      const { stream, ...rest } = started;
       let buffered = "";
+      let heldBytes = 0;
+      let held;
       const transformed = stream.pipeThrough(
         new TransformStream({
           transform(chunk, controller) {
             const part = chunk;
             if (part && part.type === "text-delta") {
-              const delta = part.textDelta ?? part.delta ?? "";
-              buffered += delta;
+              buffered += part.textDelta ?? part.delta ?? "";
             }
-            controller.enqueue(chunk);
+            if (holdsOutput && held === void 0 && part && !TURN_FRAME_PARTS.has(part.type)) {
+              held = [];
+            }
+            if (held === void 0) {
+              controller.enqueue(chunk);
+              return;
+            }
+            heldBytes += heldPartSize(chunk);
+            if (heldBytes > MAX_HELD_OUTPUT_BYTES) {
+              throw new Error(
+                `Firewall: stream parts held for the output verdict exceeded ${MAX_HELD_OUTPUT_BYTES} bytes`
+              );
+            }
+            held.push(chunk);
           },
           async flush(controller) {
+            const release = held ?? [];
             if (!buffered.trim()) {
+              release.forEach((chunk) => controller.enqueue(chunk));
               return;
             }
             try {
-              await classifyOrBlock(buffered, HookLabel.LLM_OUTPUT);
+              const parts = await enforce(
+                [{ text: buffered, hook: HookLabel.LLM_OUTPUT }],
+                async () => release,
+                (content) => release.flatMap(repliedTurn(replyText(content))),
+                params.abortSignal
+              );
+              parts.forEach((chunk) => controller.enqueue(chunk));
             } catch (err) {
               if (err instanceof FirewallBlockedException) {
+                for (const chunk of release) {
+                  if (chunk?.type === "finish") {
+                    controller.enqueue(chunk);
+                  }
+                }
                 controller.enqueue({ type: "error", error: err });
                 return;
               }
@@ -1505,11 +2191,16 @@ function createMiddleware(firewall, options = {}) {
       return { stream: transformed, ...rest };
     }
   };
+  return {
+    ...middleware,
+    wrapGenerate: (args) => linkedCall(args.params, () => middleware.wrapGenerate(args)),
+    wrapStream: (args) => linkedStream(args.params, () => middleware.wrapStream(args))
+  };
 }
-init_exceptions();
-init_hooks();
-init_modes();
-init_pending();
+
+// node_modules/@silmaril-security/sdk/dist/index.js
+init_chunk_7TKT3DRJ();
+import { randomUUID } from "crypto";
 function isHighSurrogate(code) {
   return code >= 55296 && code <= 56319;
 }
@@ -1534,12 +2225,11 @@ function sanitizeText(text) {
   }
   return out;
 }
-init_verdicts();
 var PYTHON_NONBLANK = /[^\p{White_Space}\u001c-\u001f]/u;
 function isPythonNonblankString(value) {
   return typeof value === "string" && PYTHON_NONBLANK.test(value);
 }
-var SDK_VERSION = "1.0.0";
+var SDK_VERSION = "1.1.1";
 var DEFAULT_TIMEOUT_MS = 1e4;
 var VERSION_1_PATH = "/classify";
 var VERSION_2_PATH = "/v2/classify";
@@ -1548,7 +2238,20 @@ var DEFAULT_MAX_RETRIES = 5;
 var MAX_BACKOFF_SECONDS = 30;
 var MAX_ERROR_BODY_BYTES = 1 << 16;
 var MAX_TIMEOUT_MS = 2147483647;
+var INVALID_API_URL = "Firewall: apiUrl must be an absolute HTTP or HTTPS URL with a host and a port from 1 to 65535";
+function validateApiUrl(apiUrl) {
+  let url;
+  try {
+    url = new URL(apiUrl);
+  } catch {
+    throw new Error(INVALID_API_URL);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:" || url.hostname === "" || url.port === "0") {
+    throw new Error(INVALID_API_URL);
+  }
+}
 function classifyEndpoints(apiUrl) {
+  validateApiUrl(apiUrl);
   const endpoint = (path4) => {
     const url = new URL(apiUrl);
     url.pathname = url.pathname.replace(/\/$/, "").replace(/\/(?:v2\/)?classify$/, "") + path4;
@@ -1588,24 +2291,69 @@ function legacyMode(shadowMode) {
 function surfaced(key, value) {
   return typeof value === "string" ? { [key]: value } : {};
 }
-function blockResultFromDecision(decision, mode, review) {
-  if (!isRecord2(decision) || typeof decision.action !== "string") {
+function malformedOutcomes(value) {
+  return value !== void 0 && value !== null && (!Array.isArray(value) || !value.every((outcome) => typeof outcome === "string"));
+}
+function outcomesFromDecision(value, outcome, outcomesSent) {
+  if (malformedOutcomes(value)) {
+    if (outcomesSent) {
+      throw new OutcomesCompatibilityError("the response's outcomes field is not an array of strings or null");
+    }
+    return {};
+  }
+  return {
+    ...surfaced("outcome", outcome),
+    ...Array.isArray(value) ? { outcomes: Object.freeze([...value]) } : {}
+  };
+}
+function blockResultFromDecision(decision2, mode, review, outcomesSent) {
+  if (!isRecord3(decision2) || typeof decision2.action !== "string") {
     throw new Error("Firewall: response result action must be a string");
   }
+  if (outcomesSent && !Object.hasOwn(decision2, "outcomes")) {
+    throw new OutcomesCompatibilityError("the response has no outcomes field");
+  }
   return Object.freeze({
-    action: decision.action === "allow" ? "allow" : "block",
-    ...surfaced("source", decision.source),
-    ...surfaced("confidence", decision.confidence),
-    ...surfaced("severity", decision.severity),
-    ...surfaced("outcome", decision.outcome),
-    ...decision.governance === void 0 || decision.governance === null ? {} : { governance: governanceDecisionFromResponse(decision.governance) },
-    ...surfaced("modelId", decision.model_id),
+    action: decision2.action === "allow" ? "allow" : "block",
+    ...surfaced("source", decision2.source),
+    ...surfaced("confidence", decision2.confidence),
+    ...surfaced("severity", decision2.severity),
+    ...outcomesFromDecision(decision2.outcomes, decision2.outcome, outcomesSent),
+    ...decision2.governance === void 0 || decision2.governance === null ? {} : { governance: governanceDecisionFromResponse(decision2.governance) },
+    ...surfaced("modelId", decision2.model_id),
     ...review === void 0 ? {} : { review },
     ...mode === void 0 ? {} : { mode }
   });
 }
-function blockResultsFromResponse(body, inputCount, requestedMode, requestedReview) {
-  verifyReviewAcknowledgement(isRecord2(body) ? body.review : void 0, requestedReview);
+var OUTCOME_REFUSAL = /\boutcomes?\b/i;
+function errorBody(error) {
+  try {
+    return JSON.parse(error.body);
+  } catch (parseError) {
+    if (parseError instanceof SyntaxError) return void 0;
+    throw parseError;
+  }
+}
+function refusesOutcomes(error) {
+  if (!(error instanceof SilmarilApiError) || error.status !== 422) {
+    return false;
+  }
+  const refusal = errorBody(error);
+  if (!isRecord3(refusal)) return false;
+  const { detail } = refusal;
+  return typeof detail === "string" ? OUTCOME_REFUSAL.test(detail) : Array.isArray(detail) && detail.some((entry) => isRecord3(entry) && Array.isArray(entry.loc) && entry.loc.includes("outcomes"));
+}
+function missingRoute(error) {
+  if (!(error instanceof SilmarilApiError)) return false;
+  if (error.status !== 403) return error.status === 404 || error.status === 405;
+  const body = errorBody(error);
+  return isRecord3(body) && body.message === "Missing Authentication Token";
+}
+function blockResultsFromResponse(body, inputCount, requestedMode, requestedReview, outcomesSent = false) {
+  if (outcomesSent && !(isRecord3(body) && "results" in body)) {
+    throw new OutcomesCompatibilityError("the deployment answered with a version 1 response");
+  }
+  verifyReviewAcknowledgement(isRecord3(body) ? body.review : void 0, requestedReview);
   const { results, modes } = wireDecisions(body);
   if (!Array.isArray(results)) {
     throw new Error("Firewall: response results must be an array");
@@ -1616,21 +2364,21 @@ function blockResultsFromResponse(body, inputCount, requestedMode, requestedRevi
     );
   }
   return results.map(
-    (decision, index) => blockResultFromDecision(decision, resolveMode(modes[index], requestedMode), requestedReview)
+    (decision2, index) => blockResultFromDecision(decision2, resolveMode(modes[index], requestedMode), requestedReview, outcomesSent)
   );
 }
 function wireDecisions(body) {
-  return isRecord2(body) && "results" in body ? { results: body.results, modes: [] } : {
+  return isRecord3(body) && "results" in body ? { results: body.results, modes: [] } : {
     results: adaptVersion1Response(body).results,
     modes: version1Predictions(body).map((prediction) => prediction.mode)
   };
 }
 function version1Predictions(body) {
-  const predictions = isRecord2(body) && "predictions" in body ? body.predictions : [body];
+  const predictions = isRecord3(body) && "predictions" in body ? body.predictions : [body];
   if (!Array.isArray(predictions)) {
     throw new Error("Firewall: response predictions must be an array");
   }
-  if (!predictions.every(isRecord2)) {
+  if (!predictions.every(isRecord3)) {
     throw new Error("Firewall: response prediction must be an object");
   }
   return predictions;
@@ -1639,15 +2387,17 @@ function adaptVersion1Prediction(prediction) {
   if (prediction.prediction !== "BENIGN" && prediction.prediction !== "MALICIOUS") {
     throw new Error("Firewall: response prediction must be BENIGN or MALICIOUS");
   }
-  const blocks = prediction.prediction === "MALICIOUS" || isRecord2(prediction.governance) && prediction.governance.action === "block";
+  const blocks = prediction.prediction === "MALICIOUS" || isRecord3(prediction.governance) && prediction.governance.action === "block";
   const modelBlocks = blocks && (prediction.model_prediction ?? prediction.prediction) === "MALICIOUS";
-  const hasOutcome = modelBlocks && isRecord2(prediction.outcome_scores) && Object.keys(prediction.outcome_scores).length > 0;
+  const hasOutcome = modelBlocks && isRecord3(prediction.outcome_scores) && Object.keys(prediction.outcome_scores).length > 0;
+  const outcome = hasOutcome ? prediction.primary_outcome ?? null : null;
   return {
     action: blocks ? "block" : "allow",
     source: modelBlocks ? "model" : blocks ? "governance" : null,
     confidence: null,
     severity: null,
-    outcome: hasOutcome ? prediction.primary_outcome ?? null : null,
+    outcome,
+    outcomes: typeof outcome === "string" ? [outcome] : null,
     governance: prediction.governance ?? null,
     model_id: prediction.model_id ?? null
   };
@@ -1655,7 +2405,7 @@ function adaptVersion1Prediction(prediction) {
 function adaptVersion1Response(body) {
   return {
     results: version1Predictions(body).map(adaptVersion1Prediction),
-    ...isRecord2(body) && body.review !== void 0 ? { review: body.review } : {}
+    ...isRecord3(body) && body.review !== void 0 ? { review: body.review } : {}
   };
 }
 function wireCopy(value) {
@@ -1664,7 +2414,7 @@ function wireCopy(value) {
 }
 function snapshotRequest(options) {
   return {
-    ...options,
+    ...withOutcomeSnapshot(options),
     ...options.metadata === void 0 ? {} : { metadata: wireCopy(options.metadata) },
     ...options.governance === void 0 ? {} : { governance: wireCopy(options.governance) }
   };
@@ -1675,20 +2425,21 @@ function outputRequest(input) {
     ...input.mode === void 0 ? {} : { mode: input.mode },
     ...input.review === void 0 ? {} : { review: input.review },
     ...input.metadata === void 0 ? {} : { metadata: input.metadata },
-    ...input.signal === void 0 ? {} : { signal: input.signal }
+    ...input.signal === void 0 ? {} : { signal: input.signal },
+    ...input.outcomes === void 0 ? {} : { outcomes: input.outcomes }
   };
 }
-function isRecord2(value) {
+function isRecord3(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function withSdkMetadata(metadata, info) {
   const payload = { ...metadata ?? {} };
   const existing = payload.silmaril;
-  if (existing !== void 0 && !isRecord2(existing)) {
+  if (existing !== void 0 && !isRecord3(existing)) {
     throw new Error("Firewall: metadata.silmaril must be an object when provided");
   }
   payload.silmaril = {
-    ...isRecord2(existing) ? existing : {},
+    ...isRecord3(existing) ? existing : {},
     sdk_language: "typescript",
     sdk_version: SDK_VERSION,
     request_id: info.requestId,
@@ -1730,7 +2481,7 @@ function governanceResourceToWire(resource) {
   };
 }
 function governanceResourceFromResponse(value) {
-  if (!isRecord2(value)) {
+  if (!isRecord3(value)) {
     throw new Error("Firewall: response governance resource must be an object");
   }
   if (!isGovernanceResourceKind(value.kind)) {
@@ -1770,7 +2521,7 @@ function governanceContextToWire(context) {
   };
 }
 function governanceDecisionFromResponse(value) {
-  if (!isRecord2(value)) {
+  if (!isRecord3(value)) {
     throw new Error("Firewall: response governance must be an object");
   }
   if (value.action !== "allow" && value.action !== "block") {
@@ -1802,11 +2553,29 @@ function governanceDecisionFromResponse(value) {
     ...value.reason === void 0 || value.reason === null ? {} : { reason: value.reason }
   });
 }
-async function readCappedErrorBody(response) {
+async function readCappedErrorBody(response, signal) {
   if (!response.body) {
-    return response.text().then((body2) => body2.slice(0, MAX_ERROR_BODY_BYTES)).catch(() => "");
+    return raceWithSignal(async () => {
+      try {
+        return (await response.text()).slice(0, MAX_ERROR_BODY_BYTES);
+      } catch {
+        return "";
+      }
+    }, signal);
   }
+  signal.throwIfAborted();
   const reader = response.body.getReader();
+  try {
+    return await raceWithSignal(() => readCappedErrorStream(reader), signal);
+  } finally {
+    const cleanup = reader.cancel().catch(() => void 0);
+    reader.releaseLock();
+    if (!signal.aborted) {
+      await raceWithSignal(() => cleanup, signal);
+    }
+  }
+}
+async function readCappedErrorStream(reader) {
   const chunks = [];
   let remaining = MAX_ERROR_BODY_BYTES;
   try {
@@ -1827,8 +2596,6 @@ async function readCappedErrorBody(response) {
     }
   } catch {
     return "";
-  } finally {
-    await reader.cancel().catch(() => void 0);
   }
   const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
   const body = new Uint8Array(total);
@@ -1851,7 +2618,7 @@ async function releaseDiscardedResponseBody(response) {
   } catch {
   }
 }
-async function discardResponseBody(response, signal) {
+async function raceWithSignal(work, signal) {
   signal.throwIfAborted();
   let onAbort;
   const aborted = new Promise((_resolve, reject) => {
@@ -1859,7 +2626,7 @@ async function discardResponseBody(response, signal) {
     signal.addEventListener("abort", onAbort, { once: true });
   });
   try {
-    await Promise.race([releaseDiscardedResponseBody(response), aborted]);
+    return await Promise.race([aborted, (async () => work())()]);
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
@@ -1957,6 +2724,7 @@ var Firewall = class {
   verdicts = new Remembered();
   headers;
   endpoints;
+  outcomes;
   version1Only = false;
   constructor(options) {
     if (!options.apiKey) {
@@ -1980,6 +2748,8 @@ var Firewall = class {
     this.mode = validateMode(options.mode) ?? legacyMode(options.shadowMode);
     this.review = validateReview(options.review, "review");
     this.shadowMode = this.mode === "shadow";
+    this.outcomes = snapshotOutcomes(options.outcomes);
+    mergeOutcomes(this.outcomes);
     this.pending = new PendingVerdicts(
       validateLimit("maxConcurrent", options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT),
       validateLimit("maxQueued", options.maxQueued ?? DEFAULT_MAX_QUEUED)
@@ -1990,17 +2760,38 @@ var Firewall = class {
     });
   }
   async classify(text, options = {}) {
+    options.signal?.throwIfAborted();
     const requestId = options.requestId ?? randomUUID();
     return this.classifySingle(sanitizeText(text), options, { requestId });
   }
+  /** @internal The client's outcome rules, then each later layer's. */
+  declaredRules(...layers) {
+    return mergeOutcomes(this.outcomes, ...layers);
+  }
+  /** @internal The outcome rules for one call, limited to those that apply to the call's hook. */
+  rules(hook, ...layers) {
+    return rulesFor(this.declaredRules(...layers), hook);
+  }
+  /** @internal Enforce one adapter verdict: run the handlers of the outcomes it triggered, ending in `proceed`. */
+  enforce(event, proceed) {
+    const { outcomes, ...context } = event;
+    return runHandlers(this.rules(context.hook, outcomes), context, proceed);
+  }
+  /** @internal Identifies the custom outcomes a check with this hook is sent, for remembered verdicts. */
+  outcomesHash(hook, ...layers) {
+    return outcomesHash(this.rules(hook, ...layers));
+  }
   /**
    * Run an operation while its input is classified and withhold a blocked result.
-   * The operation's signal aborts when a block arrives before it finishes, and
-   * when the caller's `signal` aborts at any point before `protect()` settles.
+   * In Block mode each triggered outcome's handler runs in order; one that returns
+   * a value replaces the result. The operation's signal aborts
+   * when a block or a replacement arrives before it finishes, and when the
+   * caller's `signal` aborts at any point before `protect()` settles.
    */
   async protect(operation, options) {
     const { text, output, ...request } = options;
     const requestedMode = validateMode(options.mode) ?? this.mode;
+    this.rules(request.hook, request.outcomes);
     const callerSignal = request.signal;
     callerSignal?.throwIfAborted();
     const controller = new AbortController();
@@ -2023,27 +2814,56 @@ var Firewall = class {
       const input = snapshotRequest(request);
       const conversation = conversationId(input.metadata);
       const outputOptions = outputRequest(input);
-      const verdict = this.pending.submit(() => this.enforce(text, input), conversation, input.signal);
-      const [, result] = await caller.until(Promise.all([
-        verdict.catch((error) => {
+      const started = Promise.resolve().then(() => {
+        callerSignal?.throwIfAborted();
+        return operation(controller.signal);
+      });
+      let decided = false;
+      let joined = false;
+      let produced;
+      started.then((value) => {
+        produced = { value };
+      }, () => void 0);
+      const failed = new Promise((_resolve, reject) => started.catch((error) => {
+        if (decided) return;
+        controller.abort(error);
+        reject(error);
+      }));
+      const result = await caller.until(Promise.race([
+        failed,
+        this.pending.submit(() => this.classify(text, input), conversation, input.signal).then((verdict) => {
+          controller.signal.throwIfAborted();
+          decided = true;
+          return this.dispatch(verdict, text, input, controller.signal, () => {
+            joined = true;
+            return started;
+          });
+        }).catch((error) => {
           controller.abort(error);
           throw error;
-        }),
-        Promise.resolve().then(() => {
-          callerSignal?.throwIfAborted();
-          return operation(controller.signal);
         })
       ]));
       callerSignal?.throwIfAborted();
+      if (!joined || produced === void 0) {
+        controller.abort(new DOMException("An outcome handler replaced the result", "AbortError"));
+        return result;
+      }
       if (output !== void 0) {
         const generated = caller.run(() => output(result));
         callerSignal?.throwIfAborted();
-        await caller.until(this.pending.submit(
-          () => this.enforce(generated, outputOptions),
-          conversation,
-          input.signal
-        ));
+        const replaced = await caller.until(
+          this.pending.submit(() => this.classify(generated, outputOptions), conversation, input.signal).then((verdict) => this.dispatch(
+            verdict,
+            generated,
+            outputOptions,
+            controller.signal,
+            () => Promise.resolve(result)
+          ))
+        );
+        callerSignal?.throwIfAborted();
+        return replaced;
       }
+      callerSignal?.throwIfAborted();
       return result;
     } finally {
       caller.dispose();
@@ -2080,19 +2900,32 @@ var Firewall = class {
       return void 0;
     }
   }
-  async enforce(text, options) {
-    const result = await this.classify(text, options);
-    if (result.action !== "allow" && (result.mode ?? "block") === "block") {
-      throw new FirewallBlockedException({
-        promptText: text,
-        ...options.hook === void 0 ? {} : { hook: options.hook },
-        ...options.toolName === void 0 ? {} : { toolName: options.toolName },
-        result
-      });
-    }
-    return result;
+  /** Enforce one verdict for `protect()`: run its handlers, ending in `proceed`. */
+  dispatch(result, text, options, signal, proceed) {
+    return runHandlers(this.rules(options.hook, options.outcomes), {
+      result,
+      text,
+      signal,
+      ...options.hook === void 0 ? {} : { hook: options.hook },
+      ...options.toolName === void 0 ? {} : { toolName: options.toolName },
+      ...options.metadata === void 0 ? {} : { metadata: options.metadata },
+      block: () => {
+        throw new FirewallBlockedException({
+          promptText: text,
+          ...options.hook === void 0 ? {} : { hook: options.hook },
+          ...options.toolName === void 0 ? {} : { toolName: options.toolName },
+          result
+        });
+      },
+      respond: (content) => content
+    }, proceed);
   }
+  /** @deprecated Send one `classify()` per input. Batches cannot carry custom outcomes. */
   async classifyBatch(texts, options = {}) {
+    options.signal?.throwIfAborted();
+    if ((options.hooks ?? [void 0]).some((hook) => wireOutcomes(this.rules(hook ?? void 0)) !== void 0)) {
+      throw new OutcomesCompatibilityError("classifyBatch() cannot send custom outcomes; send one classify() per input");
+    }
     if (texts.length === 0) {
       throw new Error("Firewall: texts must not be empty");
     }
@@ -2129,7 +2962,7 @@ var Firewall = class {
       payload.review = requestedReview;
     }
     if (options.hooks && options.hooks.length > 0) {
-      payload.hooks = options.hooks.map((h) => String(h));
+      payload.hooks = options.hooks.map((hook) => hook === null ? null : String(hook));
     }
     if (options.toolNames && options.toolNames.length > 0) {
       payload.tool_names = options.toolNames.map((t) => t === void 0 ? null : t);
@@ -2159,17 +2992,31 @@ var Firewall = class {
   async decide(payload, requestedMode, requestedReview, callerSignal) {
     callerSignal?.throwIfAborted();
     const body = JSON.stringify(payload);
+    const outcomesSent = "outcomes" in payload;
     const decode = (response) => blockResultsFromResponse(
       response,
       "texts" in payload ? payload.texts.length : 1,
       requestedMode,
-      requestedReview
+      requestedReview,
+      outcomesSent
     );
-    if (!this.version1Only) {
+    if (!this.version1Only || outcomesSent) {
       try {
         return decode(await this.postWithRetry(this.endpoints.version2, body, callerSignal));
       } catch (error) {
-        if (!(error instanceof SilmarilApiError) || !VERSION_1_FALLBACK_STATUSES.has(error.status)) {
+        if (outcomesSent && refusesOutcomes(error)) {
+          throw new OutcomesCompatibilityError(
+            `the deployment refused the request: ${error.body.slice(0, 300)}`,
+            { cause: error }
+          );
+        }
+        if (outcomesSent && missingRoute(error)) {
+          throw new OutcomesCompatibilityError(
+            `version 2 of the classify API answered HTTP ${error.status}`,
+            { cause: error }
+          );
+        }
+        if (outcomesSent || !(error instanceof SilmarilApiError) || !VERSION_1_FALLBACK_STATUSES.has(error.status)) {
           throw error;
         }
       }
@@ -2193,12 +3040,12 @@ var Firewall = class {
         });
         if (response.status !== 429 || attempt === maxRetries) {
           if (!response.ok) {
-            const errorBody = await readCappedErrorBody(response);
+            const errorBody2 = await readCappedErrorBody(response, attemptSignal.signal);
             attemptSignal.signal.throwIfAborted();
             throw new SilmarilApiError({
               status: response.status,
               statusText: response.statusText,
-              body: errorBody
+              body: errorBody2
             });
           }
           return await readBodyUnderSignal(
@@ -2206,7 +3053,7 @@ var Firewall = class {
             attemptSignal.signal
           );
         }
-        await discardResponseBody(response, attemptSignal.signal);
+        await raceWithSignal(() => releaseDiscardedResponseBody(response), attemptSignal.signal);
       } finally {
         attemptSignal.dispose();
       }
@@ -2233,6 +3080,10 @@ var Firewall = class {
     if (options.governance?.resource !== void 0) {
       payload.resource = governanceResourceToWire(options.governance.resource);
     }
+    const outcomes = wireOutcomes(this.rules(options.hook, options.outcomes));
+    if (outcomes !== void 0) {
+      payload.outcomes = outcomes;
+    }
     payload.metadata = withSdkMetadata(options.metadata, {
       ...metadataInfo,
       ...options.governance === void 0 ? {} : { governance: options.governance }
@@ -2240,8 +3091,6 @@ var Firewall = class {
     return (await this.decide(payload, requestedMode, requestedReview, options.signal))[0];
   }
 };
-init_exceptions();
-init_hooks();
 var Outcome = {
   InformationDisclosure: "information_disclosure",
   SecretExposure: "secret_exposure",
@@ -2608,7 +3457,7 @@ var MAX_CACHE_FILES_SCANNED = 128;
 async function writeOutputDecision(conversationId2, generationId, classification, options = {}) {
   if (classification.action === "allow") return false;
   const directory = options.directory ?? defaultCacheDirectory();
-  const decision = omitUndefined2({
+  const decision2 = omitUndefined2({
     version: CACHE_VERSION,
     createdAt: (options.now ?? /* @__PURE__ */ new Date()).toISOString(),
     conversationFingerprint: fingerprint2("conversation", conversationId2),
@@ -2616,7 +3465,7 @@ async function writeOutputDecision(conversationId2, generationId, classification
     action: "block",
     ...decisionEvidence(classification)
   });
-  const body = Buffer.from(`${JSON.stringify(decision)}
+  const body = Buffer.from(`${JSON.stringify(decision2)}
 `, "utf8");
   if (body.byteLength > MAX_CACHE_BYTES) return false;
   const destination = path2.join(directory, cacheFileName(conversationId2, generationId));
@@ -2725,7 +3574,7 @@ function omitUndefined2(value) {
 
 // src/cursor-hook.ts
 var PLUGIN_NAME = "cursor-firewall-plugin";
-var PLUGIN_VERSION = "0.4.3";
+var PLUGIN_VERSION = "0.4.4";
 var MAX_STDIN_BYTES = 4 * 1024 * 1024;
 var SAFE_BLOCK_MESSAGE = "Silmaril Firewall blocked potentially malicious content.";
 var MAC_DEVICE_NAME_TIMEOUT_MS = 100;
