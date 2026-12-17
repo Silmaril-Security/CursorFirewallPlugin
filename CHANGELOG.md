@@ -2,7 +2,7 @@
 
 ## 0.4.4
 
-- Pin `@silmaril-security/sdk` 1.1.1. The action-based enforcement rule is unchanged, and the plugin sends no custom outcomes. A response whose `outcomes` field is neither a list of slugs nor null now also loses its `outcome`, so local evidence records an unknown risk class for that block.
+- Pin `@silmaril-security/sdk` 1.1.1. The action-based enforcement rule is unchanged, and the plugin sends no custom outcomes. A response whose `outcomes` field is neither a list of strings nor null now also loses its `outcome`, so local evidence records an unknown risk class for that block.
 
 ## 0.4.3
 
