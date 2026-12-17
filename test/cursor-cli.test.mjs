@@ -89,7 +89,7 @@ test("bundled command hook speaks Cursor JSON over stdio", async () => {
       agent: "cursor",
       resource: { kind: "agent", id: "cursor" },
     });
-    assert.equal(payloads[0].metadata.silmaril.sdk_version, "1.0.0");
+    assert.equal(payloads[0].metadata.silmaril.sdk_version, "1.1.1");
     assert.deepEqual(payloads[2].resource, {
       kind: "mcp_tool",
       id: "fetch",

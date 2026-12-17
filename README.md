@@ -2,7 +2,7 @@
 
 Silmaril Firewall lifecycle protection for Cursor agents and subagents.
 
-The plugin classifies host-visible prompts, tool calls, tool results, file reads, assistant output, reasoning blocks, and subagent activity with the bundled `@silmaril-security/sdk` 1.0.0. Shadow and Warn return no hook output. Block acts at native denial boundaries, and replaces blocked locally exposed MCP tool results, for every classify decision whose `action` is not `allow`, whether the model or a governance policy decided it. Other completed-output boundaries remain unchanged and record `block_unavailable`.
+The plugin classifies host-visible prompts, tool calls, tool results, file reads, assistant output, reasoning blocks, and subagent activity with the bundled `@silmaril-security/sdk` 1.1.1. Shadow and Warn return no hook output. Block acts at native denial boundaries, and replaces blocked locally exposed MCP tool results, for every classify decision whose `action` is not `allow`, whether the model or a governance policy decided it. Other completed-output boundaries remain unchanged and record `block_unavailable`.
 
 ## Install
 
@@ -129,7 +129,7 @@ npm run pack:dry
 npm run install:local
 ```
 
-`npm run install:local` rebuilds `dist/cursor-hook.js` from TypeScript before installing. The committed bundle includes the pinned `@silmaril-security/sdk@1.0.0`, which calls `/v2/classify` on the configured endpoint and falls back to `/classify` on deployments that predate it. It preserves explicit local modes, compatible legacy response modes, canonical governance resources, and governance decisions, and a release installation runs `node scripts/install-local.mjs` without installing dependencies.
+`npm run install:local` rebuilds `dist/cursor-hook.js` from TypeScript before installing. The committed bundle includes the pinned `@silmaril-security/sdk@1.1.1`, which calls `/v2/classify` on the configured endpoint and falls back to `/classify` on deployments that predate it. It preserves explicit local modes, compatible legacy response modes, canonical governance resources, and governance decisions, and a release installation runs `node scripts/install-local.mjs` without installing dependencies.
 
 ## Release acceptance
 

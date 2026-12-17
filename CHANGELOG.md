@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.4
+
+- Pin `@silmaril-security/sdk` 1.1.1. Hook behavior and the action-based enforcement rule are unchanged, and the plugin sends no custom outcomes.
+
 ## 0.4.3
 
 - Apply the install lock's 30-second wait budget to process identity lookups as well as lock acquisition.
