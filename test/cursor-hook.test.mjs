@@ -1114,3 +1114,26 @@ test("package and Cursor manifests preserve release invariants", async () => {
   ));
   await stat(new URL("../dist/cursor-hook.js", import.meta.url));
 });
+
+test("hook diagnostics use the file setting unless the environment overrides it", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "silmaril-cursor-debug-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "config.json");
+  const write = t.mock.method(process.stderr, "write", () => true);
+  for (const [debug, override, expected] of [
+    [true, undefined, true],
+    [true, "false", false],
+    [false, "true", true],
+    [false, undefined, false],
+  ]) {
+    await writeFile(file, JSON.stringify({
+      enabled: true, apiKey: "test", apiUrl: "https://example.invalid/classify", debug,
+    }), { mode: 0o600 });
+    write.mock.resetCalls();
+    await runCursorHook({ hook_event_name: "afterAgentResponse", text: "" }, {
+      SILMARIL_CONFIG_PATH: file, SILMARIL_DEBUG: override,
+    });
+    assert.equal(write.mock.callCount(), Number(expected));
+    if (expected) assert.match(write.mock.calls[0].arguments[0], /unsupported_or_empty_event/);
+  }
+});

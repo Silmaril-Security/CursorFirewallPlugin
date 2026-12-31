@@ -3599,7 +3599,7 @@ var DEFAULT_DEPENDENCIES = {
 async function runCursorHook(input, env = process.env, dependencies = {}) {
   const config = resolveRuntimeConfig(env);
   if (!config) {
-    debugLog(env, "missing_config");
+    debugLog(parseBoolean2(env.SILMARIL_DEBUG) ?? false, "missing_config");
     return void 0;
   }
   const deps = { ...DEFAULT_DEPENDENCIES, ...dependencies };
@@ -3609,7 +3609,7 @@ async function runCursorHook(input, env = process.env, dependencies = {}) {
   const unavailableTarget = buildHostedHttpMcpRedactedTarget(record2);
   if (unavailableTarget) {
     await emitUnavailableEvidence(unavailableTarget, config, env, deps.evidenceEmitter);
-    debugLog(env, "classification_unavailable", {
+    debugLog(config.debug, "classification_unavailable", {
       hookEventName,
       toolName: unavailableTarget.toolName,
       reason: "cursor_http_mcp_output_redacted"
@@ -3621,7 +3621,7 @@ async function runCursorHook(input, env = process.env, dependencies = {}) {
   }
   const targets = buildCursorTargets(record2);
   if (targets.length === 0) {
-    debugLog(env, "unsupported_or_empty_event", { hookEventName });
+    debugLog(config.debug, "unsupported_or_empty_event", { hookEventName });
     return void 0;
   }
   let classified;
@@ -3635,7 +3635,7 @@ async function runCursorHook(input, env = process.env, dependencies = {}) {
     });
     classified = await withClassificationDeadline(config.timeoutMs, (signal) => classifyTargets(firewall, targets, config.endpointId, signal));
   } catch (error) {
-    debugLog(env, "classification_error", { hookEventName, targetCount: targets.length, ...safeErrorFields(error) });
+    debugLog(config.debug, "classification_error", { hookEventName, targetCount: targets.length, ...safeErrorFields(error) });
     return void 0;
   }
   if (hookEventName === "afterAgentResponse") {
@@ -3651,7 +3651,7 @@ async function runCursorHook(input, env = process.env, dependencies = {}) {
     deps.evidenceEmitter
   )));
   for (const { target, result } of classified) {
-    debugClassification(env, target, result, blocking?.target === target);
+    debugClassification(config.debug, target, result, blocking?.target === target);
   }
   return blocking ? buildBlockOutput(blocking.target, record2) : void 0;
 }
@@ -3758,7 +3758,7 @@ async function handleAgentResponse(entry, config, env, deps) {
   const { target, result } = entry;
   const cached = false;
   await emitEvidence(target, result, config, false, env, deps.evidenceEmitter);
-  debugClassification(env, target, result, false, { decisionCached: cached });
+  debugClassification(config.debug, target, result, false, { decisionCached: cached });
   return void 0;
 }
 function buildBlockOutput(target, input) {
@@ -4395,8 +4395,8 @@ function sha2563(value) {
 function safeErrorFields(error) {
   return error instanceof Error ? { errorName: error.name, errorCode: readString(error.code) } : {};
 }
-function debugClassification(env, target, result, blocked, extra = {}) {
-  debugLog(env, "classification_result", {
+function debugClassification(enabled, target, result, blocked, extra = {}) {
+  debugLog(enabled, "classification_result", {
     hookEventName: target.hookEventName,
     hook: target.firewallHook,
     toolName: target.toolName,
@@ -4405,8 +4405,8 @@ function debugClassification(env, target, result, blocked, extra = {}) {
     ...extra
   });
 }
-function debugLog(env, event, fields = {}) {
-  if (!(parseBoolean2(env.SILMARIL_DEBUG) ?? false)) return;
+function debugLog(enabled, event, fields = {}) {
+  if (!enabled) return;
   process.stderr.write(`[silmaril] ${JSON.stringify(omitUndefined3({ event, ...fields }))}
 `);
 }
@@ -4429,7 +4429,7 @@ async function main() {
     if (output) process.stdout.write(`${JSON.stringify(output)}
 `);
   } catch (error) {
-    debugLog(process.env, "hook_error", safeErrorFields(error));
+    debugLog(parseBoolean2(process.env.SILMARIL_DEBUG) ?? false, "hook_error", safeErrorFields(error));
   }
 }
 function isMainModule() {
